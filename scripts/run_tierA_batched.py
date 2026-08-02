@@ -61,6 +61,9 @@ def main():
     parser.add_argument("--budget_new_tokens", type=int, default=12000,
                     help="Override dpts_config.max_new_tokens for budget sweeps")
 
+    parser.add_argument("--budget_seconds", type=float, default=None,
+                    help="Per-problem wall-clock cap in seconds. Binds alongside ")
+
     parser.add_argument("--disable_metrics", action="store_true",help="Disable vLLM /metrics polling (avoid 503 during warmup)")
     parser.add_argument("--dataset_path", default=None,
                     help="Override dataset slice_path from config")
@@ -79,6 +82,7 @@ def main():
     parser.add_argument("--discover_branching", type=int, default=None)
     parser.add_argument("--diversify_width", type=int, default=None)
     parser.add_argument("--diversify_branching", type=int, default=None)
+
 
     args = parser.parse_args()
 
@@ -113,7 +117,7 @@ def main():
 
             "max_rollout": 20, # Safety limit
 
-            "max_step_time": 5000,
+            "max_step_time": (float(args.budget_seconds) if args.budget_seconds is not None else 5000.0),
 
             "max_new_tokens": int(args.budget_new_tokens) if args.budget_new_tokens is not None else 3000,
 
@@ -158,7 +162,7 @@ def main():
             "adaptive_depth_eta_up": 0.1,
             "adaptive_depth_eta_down": 0.05,
 
-            "adaptive_branching_enabled": True,
+            "adaptive_branching_enabled": False,
             "adaptive_branch_probe_m0": 2,
             "adaptive_branch_mmax": 4,
             "adaptive_branch_tau": 1.5,
@@ -215,7 +219,6 @@ def main():
     embedder = None
     need_embedder = (
         cfg["dpts_config"].get("adaptive_branching_enabled", False)
-        or cfg["dpts_config"].get("adaptive_locality_enabled", False)
     )
 
     if need_embedder:
@@ -247,6 +250,7 @@ def main():
             bad_token=prm_cfg["bad_token"],
             aggregation=prm_cfg.get("aggregation", "min"),
             mini_step=False,
+            prm_batch_size=int(prm_cfg.get("prm_batch_size", 8))
             #genprm_max_new_tokens=int(prm_cfg.get("genprm_max_new_tokens", 96)),
             #genprm_temperature=float(prm_cfg.get("genprm_temperature", 0.0)),
             #genprm_samples=int(prm_cfg.get("genprm_samples", 1)),
@@ -326,6 +330,8 @@ def main():
             #obj = json.loads(line)
             #if obj.get("id") in TARGET_SET:
                 #problems.append(obj)
+
+    problems = problems[:100]
 
 
     # RUN BATCHED SEARCH

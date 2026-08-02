@@ -33,7 +33,9 @@ class VLLMBackend:
             "prompt": prompts, # <--- SENDING LIST HERE
             "max_tokens": int(sampling.get("max_new_tokens", 100)),
             "temperature": float(sampling.get("temperature", 1.0)),
+            "top_p": float(sampling.get("top_p", 1.0)),
             "n": int(sampling.get("n", 1)),
+            "seed": 42,
         }
 
         if sampling.get("return_logprobs", False):

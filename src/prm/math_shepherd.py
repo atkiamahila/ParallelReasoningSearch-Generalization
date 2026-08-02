@@ -72,6 +72,59 @@ class MathShepherdPRM:
             mask = (input_ids == self.step_tag_id)
             return probs_good[mask].detach().float().cpu()
 
+    @torch.no_grad()
+    def step_scores_batch(self, questions, solutions, batch_size: int = 8):
+        """Batched step_scores. Returns a list of 1-D tensors in input order."""
+        n = len(questions)
+        if n == 0:
+            return []
+
+        if self.tokenizer.pad_token_id is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+        # RIGHT padding is required for exactness: with causal attention,
+        # trailing pads cannot affect logits at real positions.
+        self.tokenizer.padding_side = "right"
+
+        if self.mini_step:
+            texts = [f"{q} {s}{self.step_tag}" for q, s in zip(questions, solutions)]
+        else:
+            texts = [f"{q} {s}" for q, s in zip(questions, solutions)]
+
+        # length-sort so each micro-batch wastes little on padding
+        order = sorted(range(n), key=lambda i: len(texts[i]))
+        out = [None] * n
+
+        for start in range(0, n, batch_size):
+            idxs = order[start:start + batch_size]
+            print(f"[PRM_FORWARD] batch_size_actual={len(idxs)}")
+            enc = self.tokenizer(
+                [texts[i] for i in idxs],
+                return_tensors="pt",
+                padding=True,
+                add_special_tokens=True,
+            )
+            input_ids = enc["input_ids"].to(self.device)
+            attn = enc["attention_mask"].to(self.device)
+
+            hidden = self.model.model(
+                    input_ids=input_ids, attention_mask=attn, use_cache=False
+                ).last_hidden_state                                   # [B, T, H]
+            W = self.model.lm_head.weight[self.candidate_token_ids]   # [2, H]
+            logits = (hidden @ W.T).float()                       # [B, T, 2]
+            probs_good = logits.softmax(dim=-1)[:, :, 0]          # [B, T]
+
+            for row, i in enumerate(idxs):
+                valid = attn[row].bool()
+                if self.mini_step:
+                    sc = probs_good[row][valid]
+                else:
+                    m = (input_ids[row] == self.step_tag_id) & valid
+                    sc = probs_good[row][m]
+                out[i] = sc.detach().float().cpu()
+
+            del logits, probs_good
+        return out
+
     def aggregate(self, scores: torch.Tensor, how: str = "min") -> float:
         """
         Aggregation is over:

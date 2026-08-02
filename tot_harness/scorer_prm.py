@@ -21,9 +21,11 @@ class PRMScorer:
         aggregation: str,
         mini_step: bool = False,
         backend: str = "math_shepherd",
+        prm_batch_size: int = 8,
     ):
         self.backend = backend
         self.mini_step = mini_step
+        self.prm_batch_size = prm_batch_size
         if backend not in PRM_REGISTRY:
             raise ValueError(f"Unknown PRM backend: {backend}")
         cls = PRM_REGISTRY[backend]
@@ -36,6 +38,7 @@ class PRMScorer:
             bad_token=bad_token,
             mini_step=mini_step,
         )
+        self.prm_batch_size = prm_batch_size
         self.aggregation = aggregation
         self.step_tag = step_tag
 
@@ -52,3 +55,18 @@ class PRMScorer:
             scores = self.prm.step_scores(question, completion)
 
         return self.prm.aggregate(scores, self.aggregation)
+
+    def score_batch(self, questions, completions, batch_size: int = None):
+        if not questions:
+            return []
+        bs = batch_size or getattr(self, "prm_batch_size", 8)
+
+        if self.mini_step:
+            prepped = list(completions)
+        elif self.backend == "math_shepherd":
+            prepped = [to_step_tagged(c, self.step_tag) for c in completions]
+        else:
+            prepped = list(completions)
+
+        all_scores = self.prm.step_scores_batch(questions, prepped, batch_size=bs)
+        return [self.prm.aggregate(s, self.aggregation) for s in all_scores]

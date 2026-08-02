@@ -531,7 +531,7 @@ class ProblemState:
 
         self.max_rollout_iters = int(dcfg["max_rollout"])
 
-        self.max_step_time_s = int(dcfg["max_step_time"])
+        self.max_step_time_s = float(dcfg["max_step_time"])
 
         self.max_tokens_global = int(dcfg["max_new_tokens"])
 
@@ -650,6 +650,7 @@ class ProblemState:
         self.total_prm_time = 0.0
 
         self.total_prm_calls = 0
+        self.total_prm_batches = 0
 
         self.total_prm_chars = 0
 
@@ -658,6 +659,13 @@ class ProblemState:
         self.expanded_children = 0
 
         self.iter = 0
+
+        # --- wall-clock budget instrumentation ---
+        self.t_first_step = None      # set when this problem first contributes prompts
+        self.n_batch_steps = 0        # steps in which it contributed
+        self.sum_concurrency = 0      # sum of len(active_states) over those steps
+        self.sum_batch_prompts = 0    # sum of total prompts in batch over those steps
+        self.own_prompts = 0          # its own prompts over those steps
 
         # -------------------------------
         # Stage-0 systems diagnostics
@@ -919,20 +927,16 @@ class ProblemState:
         """Returns True if problem should stop."""
 
         if self.finished: return True
-
-        
-
-        if (time.time() - self.t_start) > self.max_step_time_s:
-
+        _clock0 = self.t_first_step if self.t_first_step is not None else self.t_start
+        if (time.time() - _clock0) > self.max_step_time_s:
             self.stop_reason = "budget_time"
-
             return True
 
-        if self.total_generated_tokens >= self.max_tokens_global:
+        #if self.total_generated_tokens >= self.max_tokens_global:
 
-            self.stop_reason = "budget_tokens"
+            #self.stop_reason = "budget_tokens"
 
-            return True
+            #return True
 
         #if self.iter >= self.max_rollout_iters:
 
@@ -1022,10 +1026,10 @@ class ProblemState:
         parent_ids_log = []
 
         #width = 4 if not self.candidate_found_yet else self.post_candidate_branch_width
-        width = 1
+        #width = 1
         #width = self.tree_width if not self.candidate_found_yet else self.post_candidate_branch_width
         #width= self.tree_width
-        #width = self.current_expand_width()
+        width = self.current_expand_width()
 
         # pre-candidate: keep old behavior
         if not self.candidate_found_yet:
@@ -1579,14 +1583,25 @@ class ProblemState:
             "time_total_s": float(time.time() - self.t_start),
 
             "time_llm_forward_s": float(self.total_llm_time),
+            "n_batch_steps": int(self.n_batch_steps),
+            "admission_delay_s": float(
+                (self.t_first_step - self.t_start) if self.t_first_step else 0.0),
+            "mean_concurrency": (
+                float(self.sum_concurrency / self.n_batch_steps)
+                if self.n_batch_steps else None),
+            "own_prompt_share": (
+                float(self.own_prompts / self.sum_batch_prompts)
+                if self.sum_batch_prompts else None),
 
             "time_prm_s": float(self.total_prm_time),
             "total_prm_calls": int(self.total_prm_calls),
+            "total_prm_batches": int(self.total_prm_batches),
+
             "avg_prm_solution_chars": (
                 float(self.total_prm_chars / self.total_prm_calls)
                 if self.total_prm_calls > 0 else None
             ),
-            "avg_prm_ms_per_call": (
+            "avg_prm_ms_per_item_amortized": (
                 float(1000.0 * self.total_prm_time / self.total_prm_calls)
                 if self.total_prm_calls > 0 else None
             ),
@@ -1771,13 +1786,10 @@ def run_batched_tot(
 
                 # 3. Add to Batch
 
+                n_before = len(batch_prompts)
+
+
                 for parent_node in parents:
-
-                    if parent_node.depth >= state.tree_depth:
-
-                        continue
-
-                    
 
                     # Store mapping for the response
 
@@ -1786,6 +1798,8 @@ def run_batched_tot(
                     batch_prompts.append(full_text)
 
                     request_map.append((state, parent_node))
+                if len(batch_prompts) > n_before and state.t_first_step is None:
+                    state.t_first_step = time.time()
 
 
             
@@ -2105,6 +2119,47 @@ def run_batched_tot(
             batch_children_scored = 0
 
 
+
+            # --- PHASE 2.5: BATCHED PRM SCORING ---
+            prm_batch_keys, prm_batch_questions, prm_batch_solutions = [], [], []
+            gen_toks_cache, prm_score_cache, prm_chars_cache = {}, {}, {}
+
+            for req_idx, res in enumerate(gen_results):
+                state_b, parent_b = request_map[req_idx]
+                context_b = parent_b.prompt + parent_b.completion
+                for j, child_text in enumerate(list(res.texts)):
+                    try:
+                        gt = token_counter.count_generated_tokens_delta(context_b, child_text)
+                    except Exception:
+                        gt = 0
+                    gen_toks_cache[(req_idx, j)] = gt
+                    if gt == 0 or is_bad_child_completion(child_text):
+                        continue
+                    full_b = context_b + child_text
+                    sol_b = (full_b[state_b.prompt_len:]
+                             if len(full_b) > state_b.prompt_len else child_text)
+                    prm_batch_keys.append((req_idx, j))
+                    prm_batch_questions.append(state_b.question)
+                    prm_batch_solutions.append(sol_b)
+                    prm_chars_cache[(req_idx, j)] = len(sol_b or "")
+
+            prm_batch_wall_s = 0.0
+            total_chars = 1
+            if prm_batch_keys:
+                _p0 = time.time()
+                try:
+                    scored = scorer.score_batch(prm_batch_questions, prm_batch_solutions)
+                except Exception as e:
+                    print(f"Batched Scoring Error: {e}")
+                    scored = [None] * len(prm_batch_keys)
+                prm_batch_wall_s = time.time() - _p0
+                batch_prm_time_s += prm_batch_wall_s
+                request_map[prm_batch_keys[0][0]][0].total_prm_batches += 1
+                for k, v in zip(prm_batch_keys, scored):
+                    prm_score_cache[k] = v
+                total_chars = sum(prm_chars_cache.values()) or 1
+
+
             # --- PHASE 3: EXPANSION & SCORING ---
 
             for req_idx, res in enumerate(gen_results):
@@ -2116,7 +2171,7 @@ def run_batched_tot(
 
                 # Update LLM Time
 
-                state.total_llm_time += res.time_llm_forward_s if hasattr(res, 'time_llm_forward_s') else avg_time
+                state.total_llm_time += float(getattr(res, "time_llm_forward_s", 0.0) or 0.0) / max(1, len(gen_results))
 
                 probe_texts = list(res.texts)
                 
@@ -2147,11 +2202,11 @@ def run_batched_tot(
 
                     # Budget Check inside the loop
 
-                    if state.total_generated_tokens >= state.max_tokens_global:
+                    #if state.total_generated_tokens >= state.max_tokens_global:
 
-                        state.stop_reason = "budget_tokens"
+                        #state.stop_reason = "budget_tokens"
 
-                        continue
+                        #continue
 
 
                     # Count Tokens
@@ -2159,6 +2214,9 @@ def run_batched_tot(
                     # Note: parent_node.prompt + parent_node.completion is the 'prompt' for this step
 
                     context = parent_node.prompt + parent_node.completion
+                    gen_toks = gen_toks_cache.get((req_idx, j))
+                    if gen_toks is None:
+                        gen_toks = token_counter.count_generated_tokens_delta(context, child_text)
 
                     gen_toks = token_counter.count_generated_tokens_delta(context, child_text)
 
@@ -2203,24 +2261,24 @@ def run_batched_tot(
                         solution_so_far = child_text # Fallback
                   
 
-                    # PRM Scoring
+                    # PRM Scoring (precomputed in PHASE 2.5)
                     solution_chars = len(solution_so_far or "")
-
-                    s0 = time.time()
-
-
-                    try:
-                        prm_score = float(scorer.score(state.question, solution_so_far))
-                    except Exception as e:
-                        print(f"Scoring Error: {e}")
-                        prm_score = -1.0
-                    score_dt = time.time() - s0
-                    batch_prm_time_s += score_dt
+                    cached = prm_score_cache.get((req_idx, j), None)
+                    if cached is None:
+                        s0 = time.time()
+                        try:
+                            prm_score = float(scorer.score(state.question, solution_so_far))
+                        except Exception as e:
+                            print(f"Scoring Error: {e}")
+                            prm_score = -1.0
+                        score_dt = time.time() - s0
+                        batch_prm_time_s += score_dt          # fallback only
+                    else:
+                        prm_score = float(cached)
+                        score_dt = prm_batch_wall_s * (solution_chars / total_chars)
                     state.total_prm_time += score_dt
                     state.total_prm_calls += 1
                     state.total_prm_chars += solution_chars
-
-
                     
 
                     if not math.isfinite(prm_score): prm_score = -1.0
@@ -2301,6 +2359,24 @@ def run_batched_tot(
 
                         state.latest_candidate_id = nid
                         state.recent_candidate_ids.append(nid)
+                        _now = time.time()
+                        try:
+                            _cand_ans = extract_final_answer(new_node.prompt + new_node.completion)
+                        except Exception:
+                            _cand_ans = None
+                        state.log_f.write(json.dumps({
+                            "problem_id": state.id,
+                            "event": "candidate_arrival",
+                            "iter": state.iter,
+                            "node_id": nid,
+                            "depth": new_node.depth,
+                            "t_rel": _now - state.t_start,          # wall clock since admission
+                            "answer": _cand_ans,
+                            "prm_score": new_node.prm_score,
+                            "tokens_so_far": int(state.total_generated_tokens),
+                            "llm_time_so_far": float(state.total_llm_time),
+                            "prm_time_so_far": float(state.total_prm_time),
+                        }) + "\n")
 
                         if state.should_stop_after_new_candidate(new_node):
                             state.log_f.write(json.dumps({
@@ -2522,6 +2598,16 @@ def run_batched_tot(
                     }
                 batch_metrics_f.write(json.dumps(post_rec) + "\n")
                 batch_metrics_f.flush()
+                _n_active = len(active_states)
+                _n_prompts = len(batch_prompts)
+                _own = {}
+                for _s, _ in request_map:
+                    _own[id(_s)] = _own.get(id(_s), 0) + 1
+                for _s in {id(s): s for s, _ in request_map}.values():
+                    _s.n_batch_steps += 1
+                    _s.sum_concurrency += _n_active
+                    _s.sum_batch_prompts += _n_prompts
+                    _s.own_prompts += _own[id(_s)]
 
 
 
