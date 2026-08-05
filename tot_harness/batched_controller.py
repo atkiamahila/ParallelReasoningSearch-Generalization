@@ -2028,6 +2028,10 @@ def run_batched_tot(
                 # Counters
                 d_hits = get_counter_delta(pre_m, post_m, "vllm:prefix_cache_hits_total")
                 d_queries = get_counter_delta(pre_m, post_m, "vllm:prefix_cache_queries_total")
+                d_prompt_tok = get_counter_delta(pre_m, post_m, "vllm:prompt_tokens_total")
+                d_gen_tok    = get_counter_delta(pre_m, post_m, "vllm:generation_tokens_total")
+                d_preempt    = get_counter_delta(pre_m, post_m, "vllm:num_preemptions_total")
+                decode_t     = get_hist_delta(pre_m, post_m, "vllm:request_decode_time_seconds")
 
                 kv_usage = get_gauge(post_m, "vllm:kv_cache_usage_perc", agg="max")
                 n_run = get_gauge(post_m, "vllm:num_requests_running", agg="sum")
@@ -2060,6 +2064,11 @@ def run_batched_tot(
                         "delta_prefix_cache_hits": float(d_hits),
                         "delta_prefix_cache_queries": float(d_queries),
                         "prefix_hit_rate_window": (float(d_hits) / float(d_queries)) if d_queries > 0 else None,
+
+                        "delta_prompt_tokens": d_prompt_tok,
+                        "delta_generation_tokens": d_gen_tok,
+                        "delta_preemptions": d_preempt,
+                        "decode_mean_s_window": safe_mean(decode_t["sum"], decode_t["count"]),
 
                         "delta_ttft_count": float(ttft["count"]),
                         "ttft_mean_s_window": safe_mean(ttft["sum"], ttft["count"]),
@@ -2154,10 +2163,22 @@ def run_batched_tot(
                     scored = [None] * len(prm_batch_keys)
                 prm_batch_wall_s = time.time() - _p0
                 batch_prm_time_s += prm_batch_wall_s
-                request_map[prm_batch_keys[0][0]][0].total_prm_batches += 1
+                #request_map[prm_batch_keys[0][0]][0].total_prm_batches += 1
                 for k, v in zip(prm_batch_keys, scored):
                     prm_score_cache[k] = v
                 total_chars = sum(prm_chars_cache.values()) or 1
+
+
+            round_finish_t = time.time()
+            expired_states = set()
+            for state, _ in request_map:
+                clock0 = (
+                        state.t_first_step
+                        if state.t_first_step is not None
+                        else state.t_start
+                    )
+                if round_finish_t - clock0 > state.max_step_time_s:
+                    expired_states.add(state)
 
 
             # --- PHASE 3: EXPANSION & SCORING ---
@@ -2165,7 +2186,10 @@ def run_batched_tot(
             for req_idx, res in enumerate(gen_results):
 
                 state, parent_node = request_map[req_idx]
+                if state in expired_states:
+                    continue
                 parent_node.times_expanded += 1
+
 
                 
 
@@ -2296,7 +2320,7 @@ def run_batched_tot(
                     nid = f"n{state.next_id}"
 
                     state.next_id += 1
-
+ 
                     
 
                     new_node = Node(
@@ -2511,7 +2535,6 @@ def run_batched_tot(
                         heapq.heappush(state.frontier, state.frontier_item_for_node(parent_node))
 
                     
-
             # Increment Iterations for all touched states
 
             # effectively incremented the 'iter' counter for every state that contributed prompts
@@ -2519,10 +2542,19 @@ def run_batched_tot(
     
 
             unique_states_touched = set(s for s, _ in request_map)
+            attempted_states = set(s for s, _ in request_map)
+            committed_states = attempted_states - expired_states
+
+            if prm_batch_keys:
+                state = request_map[prm_batch_keys[0][0]][0]
+                if state in committed_states:
+                    state.total_prm_batches += 1
             # Stage-0 per-state cumulative diagnostics.
             batch_wall_for_diag = float((post_t - pre_t) if (post_t and pre_t) else (time.time() - t0))
             per_request_wall_s = batch_wall_for_diag / max(1, len(request_map))
             for req_idx, (s, parent_node) in enumerate(request_map):
+                if s in expired_states:
+                    continue
                 phase = req_meta[req_idx]["phase"]
                 out_sum = int(req_meta[req_idx].get("output_tokens_sum") or 0)
                 prompt_tok = req_meta[req_idx].get("prompt_tokens")
@@ -2543,7 +2575,7 @@ def run_batched_tot(
                         )
 
             # Per-iteration summary instrumentation (one record per touched state)
-            for s in unique_states_touched:
+            for s in committed_states:
 
                 depths = list(getattr(s, "_last_popped_parent_depths", []))
 
@@ -2611,9 +2643,18 @@ def run_batched_tot(
 
 
 
-            for s in unique_states_touched:
+            for s in committed_states:
 
                 s.iter += 1
+
+            for state in expired_states:
+                state.stop_reason = "budget_time_round_discarded"
+                state.finalize()
+                if state in active_states:
+                    active_states.remove(state)
+                if state not in finished_states:
+                    finished_states.append(state)
+            refill_batch()
 
 
     except KeyboardInterrupt:
