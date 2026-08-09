@@ -82,6 +82,22 @@ def main():
     parser.add_argument("--discover_branching", type=int, default=None)
     parser.add_argument("--diversify_width", type=int, default=None)
     parser.add_argument("--diversify_branching", type=int, default=None)
+    parser.add_argument(
+        "--pipelined",
+        action="store_true",
+        help="Per-request async generation with PRM scoring overlapped inside each round",
+    )
+    parser.add_argument(
+        "--pipeline_max_concurrency",
+        type=int,
+        default=128,
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Base seed; per-request seeds are derived from it",
+    )
 
 
     args = parser.parse_args()
@@ -233,6 +249,24 @@ def main():
     model_id = args.model_id if args.model_id is not None else raw_cfg["generator"]["model_id"]
 
     backend = VLLMBackend(base_url=args.vllm_url, model=model_id)
+    async_backend = None
+
+    if getattr(args, "pipelined", False):
+        from tot_harness.backend_vllm_async import AsyncVLLMBackend
+
+        async_backend = AsyncVLLMBackend(
+            base_url=args.vllm_url,
+            model=model_id,
+            max_concurrency=int(
+                getattr(args, "pipeline_max_concurrency", 128)
+            ),
+            base_seed=int(getattr(args, "seed", 42)),
+        )
+
+        print(
+            "[PIPELINE] pipelined rounds enabled "
+            "(per-request seeds, PRM overlap)"
+        )
 
 
     # Setup Scorer (PRM)
@@ -363,6 +397,7 @@ def main():
         batch_problems=args.batch_problems,
         batch_metrics_f=batch_metrics_f,
         metrics_url=metrics_url,
+        async_backend=async_backend,
         verifier=verifier,
         embedder=embedder,
 

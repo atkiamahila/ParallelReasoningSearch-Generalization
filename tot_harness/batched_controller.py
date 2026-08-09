@@ -651,6 +651,8 @@ class ProblemState:
 
         self.total_prm_calls = 0
         self.total_prm_batches = 0
+        self.time_prm_busy_s = 0.0
+        self.time_prm_tail_s = 0.0
 
         self.total_prm_chars = 0
 
@@ -1659,6 +1661,7 @@ def run_batched_tot(
     batch_problems: int = 10,
     batch_metrics_f=None,
     metrics_url: Optional[str] = None,
+    async_backend=None,
 
 ):
 
@@ -1904,7 +1907,57 @@ def run_batched_tot(
             
 
 
-                gen_results = backend.generate_batch(batch_prompts, sampling=sampling)
+                #gen_results = backend.generate_batch(batch_prompts, sampling=sampling)
+                pipeline_round_stats = None
+                pipelined_prm_done = False
+
+                if (
+                    async_backend is not None
+                    and not state.adaptive_branching_enabled
+                ):
+                    # Per-request generation with PRM scoring overlapped
+                    # with generation inside the current search round.
+                    from tot_harness.pipeline import run_round_sync
+
+                    (
+                        gen_results,
+                        _pipe_gen_toks_cache,
+                        _pipe_prm_score_cache,
+                        pipeline_round_stats,
+                    ) = run_round_sync(
+                        async_backend,
+                        scorer,
+                        token_counter,
+                        batch_prompts,
+                        request_map,
+                        sampling,
+                        batch_id,
+                        is_bad_child_completion,
+                        prm_microbatch_max=int(
+                            cfg.get("pipeline", {}).get(
+                                "prm_microbatch_max",
+                                cfg.get("prm", {}).get(
+                                    "prm_batch_size",
+                                    8,
+                                ),
+                            )
+                        ),
+                    )
+                    batch_prm_busy_s = float(
+                            pipeline_round_stats.get("prm_busy_s", 0.0)
+                    )
+                    batch_prm_tail_s = float(
+                            pipeline_round_stats.get("prm_tail_s", 0.0)
+                    )
+                    batch_prm_time_s = batch_prm_tail_s
+
+                    pipelined_prm_done = True
+
+                else:
+                    gen_results = backend.generate_batch(
+                        batch_prompts,
+                        sampling=sampling,
+                    )
                 any_lp = any((getattr(gr, "token_logprobs", None) is not None) for gr in gen_results) if gen_results else False
                 nll_helper.ensure_or_fallback(any_lp)
                 # --- ADAPTIVE BRANCHING: batched extra generation for selected parents ---
@@ -2106,6 +2159,7 @@ def run_batched_tot(
                         "returned_output_tokens_mean": float(mean(returned_output_tokens_all)) if returned_output_tokens_all else None,
                         "round_budget_proxy_global_batch_id": int(batch_id),
                         "round_budget_proxy_num_parent_requests": int(len(batch_prompts)),
+                        "pipeline": pipeline_round_stats,
                     }
                 batch_metrics_f.write(json.dumps(rec) + "\n")
                 batch_metrics_f.flush()
@@ -2122,6 +2176,8 @@ def run_batched_tot(
             avg_time = (t1 - t0) / len(batch_prompts) if batch_prompts else 0
             postprocess_t0 = time.time()
             batch_prm_time_s = 0.0
+            batch_prm_busy_s = 0.0
+            batch_prm_tail_s = 0.0
             batch_accepted_output_tokens = 0
             batch_dead_children = 0
             batch_new_candidates = 0
@@ -2130,44 +2186,90 @@ def run_batched_tot(
 
 
             # --- PHASE 2.5: BATCHED PRM SCORING ---
-            prm_batch_keys, prm_batch_questions, prm_batch_solutions = [], [], []
-            gen_toks_cache, prm_score_cache, prm_chars_cache = {}, {}, {}
+            #prm_batch_keys, prm_batch_questions, prm_batch_solutions = [], [], []
+            #gen_toks_cache, prm_score_cache, prm_chars_cache = {}, {}, {}
+            prm_batch_keys = []
+            prm_batch_questions = []
+            prm_batch_solutions = []
+            gen_toks_cache = {}
+            prm_score_cache = {}
+            prm_chars_cache = {}
 
-            for req_idx, res in enumerate(gen_results):
-                state_b, parent_b = request_map[req_idx]
-                context_b = parent_b.prompt + parent_b.completion
-                for j, child_text in enumerate(list(res.texts)):
-                    try:
-                        gt = token_counter.count_generated_tokens_delta(context_b, child_text)
-                    except Exception:
-                        gt = 0
-                    gen_toks_cache[(req_idx, j)] = gt
-                    if gt == 0 or is_bad_child_completion(child_text):
+            if pipelined_prm_done:
+                gen_toks_cache = _pipe_gen_toks_cache
+                prm_score_cache = _pipe_prm_score_cache
+                prm_batch_wall_s = 0.0
+                total_chars = 1
+                touched_states = []
+                seen_state_ids = set()
+
+                for state_b, _parent_b in request_map:
+                    state_identity = id(state_b)
+                    if state_identity in seen_state_ids:
                         continue
-                    full_b = context_b + child_text
-                    sol_b = (full_b[state_b.prompt_len:]
-                             if len(full_b) > state_b.prompt_len else child_text)
-                    prm_batch_keys.append((req_idx, j))
-                    prm_batch_questions.append(state_b.question)
-                    prm_batch_solutions.append(sol_b)
-                    prm_chars_cache[(req_idx, j)] = len(sol_b or "")
 
-            prm_batch_wall_s = 0.0
-            total_chars = 1
+                    seen_state_ids.add(state_identity)
+                    touched_states.append(state_b)
+
+                if len(touched_states) != 1:
+                    raise RuntimeError(
+                        "Current pipeline per-problem PRM timing expects "
+                        f"batch_problems=1, but found {len(touched_states)} states"
+                    )
+
+                pipeline_state = touched_states[0]
+
+                pipeline_state.time_prm_busy_s += batch_prm_busy_s
+                pipeline_state.total_prm_time += batch_prm_tail_s
+
+            
+            if not pipelined_prm_done:
+                for req_idx, res in enumerate(gen_results):
+                    state_b, parent_b = request_map[req_idx]
+                    context_b = parent_b.prompt + parent_b.completion
+                    for j, child_text in enumerate(list(res.texts)):
+                        try:
+                            gt = token_counter.count_generated_tokens_delta(context_b, child_text)
+                        except Exception:
+                            gt = 0
+                        gen_toks_cache[(req_idx, j)] = gt
+                        if gt == 0 or is_bad_child_completion(child_text):
+                            continue
+                        full_b = context_b + child_text
+                        sol_b = (full_b[state_b.prompt_len:]
+                                if len(full_b) > state_b.prompt_len else child_text)
+                        prm_batch_keys.append((req_idx, j))
+                        prm_batch_questions.append(state_b.question)
+                        prm_batch_solutions.append(sol_b)
+                        prm_chars_cache[(req_idx, j)] = len(sol_b or "")
+
+            if not pipelined_prm_done:
+                prm_batch_wall_s = 0.0
+                total_chars = 1
+
             if prm_batch_keys:
                 _p0 = time.time()
+
                 try:
-                    scored = scorer.score_batch(prm_batch_questions, prm_batch_solutions)
+                    scored = scorer.score_batch(
+                        prm_batch_questions,
+                        prm_batch_solutions,
+                    )
                 except Exception as e:
                     print(f"Batched Scoring Error: {e}")
                     scored = [None] * len(prm_batch_keys)
+
                 prm_batch_wall_s = time.time() - _p0
                 batch_prm_time_s += prm_batch_wall_s
-                #request_map[prm_batch_keys[0][0]][0].total_prm_batches += 1
+                batch_prm_busy_s += prm_batch_wall_s
+                batch_prm_tail_s += prm_batch_wall_s
+
+                request_map[prm_batch_keys[0][0]][0].total_prm_batches += 1
+
                 for k, v in zip(prm_batch_keys, scored):
                     prm_score_cache[k] = v
-                total_chars = sum(prm_chars_cache.values()) or 1
 
+                total_chars = sum(prm_chars_cache.values()) or 1
 
             round_finish_t = time.time()
             expired_states = set()
@@ -2621,6 +2723,8 @@ def run_batched_tot(
                         "phase_counts": dict(phase_counts_post),
                         "postprocess_wall_s": float(postprocess_t1 - postprocess_t0),
                         "batch_prm_time_s": float(batch_prm_time_s),
+                        "batch_prm_busy_s": float(batch_prm_busy_s),
+                        "batch_prm_tail_s": float(batch_prm_tail_s),
                         "batch_non_prm_postprocess_s": float((postprocess_t1 - postprocess_t0) - batch_prm_time_s),
                         "children_scored": int(batch_children_scored),
                         "accepted_output_tokens_sum": int(batch_accepted_output_tokens),
