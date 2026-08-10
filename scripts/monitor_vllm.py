@@ -7,7 +7,7 @@ import csv
 
 def monitor_vllm_continuously(metrics_url="http://127.0.0.1:18000/metrics", 
                               output_file="vllm_monitor.csv",
-                              interval=0.5):
+                              interval=0.1):
     """Monitor vLLM metrics in real-time"""
     
     print(f"Starting vLLM monitoring. Output: {output_file}")

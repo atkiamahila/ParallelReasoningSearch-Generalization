@@ -2085,6 +2085,7 @@ def run_batched_tot(
                 d_gen_tok    = get_counter_delta(pre_m, post_m, "vllm:generation_tokens_total")
                 d_preempt    = get_counter_delta(pre_m, post_m, "vllm:num_preemptions_total")
                 decode_t     = get_hist_delta(pre_m, post_m, "vllm:request_decode_time_seconds")
+                tpot         = get_hist_delta(pre_m, post_m, "vllm:time_per_output_token_seconds")
 
                 kv_usage = get_gauge(post_m, "vllm:kv_cache_usage_perc", agg="max")
                 n_run = get_gauge(post_m, "vllm:num_requests_running", agg="sum")
@@ -2122,6 +2123,7 @@ def run_batched_tot(
                         "delta_generation_tokens": d_gen_tok,
                         "delta_preemptions": d_preempt,
                         "decode_mean_s_window": safe_mean(decode_t["sum"], decode_t["count"]),
+                        "tpot_mean_s_window": safe_mean(tpot["sum"], tpot["count"]),
 
                         "delta_ttft_count": float(ttft["count"]),
                         "ttft_mean_s_window": safe_mean(ttft["sum"], ttft["count"]),

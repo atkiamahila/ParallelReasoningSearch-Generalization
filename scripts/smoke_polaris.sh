@@ -42,7 +42,7 @@ GEN_MODEL="meta-llama/Llama-3.2-3B-Instruct"
 PRM_MODEL="peiyi9979/math-shepherd-mistral-7b-prm"
 GEN_PORT=18000
 PRM_PORT=18001
-PRM_VLLM="${PRM_VLLM:-0}"                   # 1 = also launch vLLM PRM server (GPU 2)
+PRM_VLLM="${PRM_VLLM:-1}"                   # 1 = also launch vLLM PRM server (GPU 2)
 GEN_GPU_MEM_UTIL=0.90                       # dedicated GPU -> generous KV
 DATASET="data/gsm8k_test_first50.jsonl"     # small slice for smoke
 BATCH_PROBLEMS=1
@@ -51,6 +51,13 @@ BASE_SEED=42
 PIPE_CONCURRENCY=64
 SEARCH_WIDTH=8
 SEARCH_BRANCHING=8
+
+# Knee characterization
+RUN_KNEE="${RUN_KNEE:-1}"
+GEN_KNEE_PROMPT_TOKENS=291
+#
+# # Temporary estimate until we measure actual PRM input tokens.
+PRM_KNEE_PROMPT_TOKENS=393
 # --------------------------------------------------------------------------- #
 
 RUN_NAME="${1:-smoke_pipelined}"
@@ -197,6 +204,8 @@ export HOST_IP=127.0.0.1
 export VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=1
 export VLLM_NO_USAGE_STATS=1
 export VLLM_LOGGING_LEVEL=WARNING
+export PRM_CONFIG="${RUN_DIR}/config_snapshot.yaml"
+export PRM_VLLM_URL="http://127.0.0.1:18001"
 
 # Fail now rather than after server launch.
 command -v python >/dev/null || {
@@ -270,6 +279,8 @@ echo "RUNNING" > "${RUN_DIR}/STATUS"
 cp "${PROJECT_ROOT}/configs/contract/dpts_match.yaml" \
    "${RUN_DIR}/config_snapshot.yaml"
 
+sed -i 's/backend: "math_shepherd"/backend: "math_shepherd_vllm"/' "${RUN_DIR}/config_snapshot.yaml"
+
 python -m pip freeze > "${RUN_DIR}/pip_freeze.txt" 2>/dev/null || true
 
 # ------------------------- CLEANUP TRAP ------------------------------------ #
@@ -341,24 +352,59 @@ apptainer exec --nv \
         --gpu-memory-utilization "${GEN_GPU_MEM_UTIL}" \
         --enable-prefix-caching \
         --max-model-len 4096 \
-        --max-num-seqs 32 \
+        --max-num-seqs 128 \
         --disable-log-requests \
     > "${RUN_DIR}/vllm_gen.log" 2>&1 &
 
 GEN_PID=$!
 PIDS+=("${GEN_PID}")
-# ------------------------- 4. OPTIONAL PRM SERVER -------------------------- #
+
+# ------------------------- 4. VLLM PRM SERVER ------------------------------ #
 if [[ "${PRM_VLLM}" == "1" ]]; then
-    log "starting vLLM PRM on GPU 2 :${PRM_PORT}"
-    CUDA_VISIBLE_DEVICES=2 vllm serve "${PRM_MODEL}" \
-        --port "${PRM_PORT}" \
-	--host 127.0.0.1 \
-    	--port "${PRM_PORT}" \
-    	--download-dir "${HF_HOME}" \
-        --gpu-memory-utilization 0.85 \
-        --disable-log-requests \
+    log "starting vLLM PRM on GPU 1 :${PRM_PORT}"
+
+    CUDA_VISIBLE_DEVICES=1 \
+    apptainer exec --nv \
+        --bind /lus/grand/projects/VeloC/atkia:/workspace \
+        --bind "${CACHE_ROOT}:/cache" \
+        --bind "${SHORT_TMP}:${SHORT_TMP}" \
+        --env HF_HOME=/cache/hf \
+        --env TRANSFORMERS_CACHE=/cache/hf \
+        --env HUGGINGFACE_HUB_CACHE=/cache/hf/hub \
+        --env HF_HUB_CACHE=/cache/hf/hub \
+        --env TORCH_HOME=/cache/torch \
+        --env TMPDIR="${SHORT_TMP}" \
+        --env TMP="${SHORT_TMP}" \
+        --env TEMP="${SHORT_TMP}" \
+        --env VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT}" \
+        --env TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR}" \
+        --env TRITON_CACHE_DIR="${TRITON_CACHE_DIR}" \
+        --env XDG_CACHE_HOME="${XDG_CACHE_HOME}" \
+        --env HF_HUB_DISABLE_XET=1 \
+        --env CC=/usr/bin/gcc \
+        --env CXX=/usr/bin/g++ \
+        --env CUDAHOSTCXX=/usr/bin/g++ \
+        --env http_proxy="${http_proxy}" \
+        --env https_proxy="${https_proxy}" \
+        --env HTTP_PROXY="${HTTP_PROXY}" \
+        --env HTTPS_PROXY="${HTTPS_PROXY}" \
+        --env no_proxy="${no_proxy}" \
+        --env NO_PROXY="${NO_PROXY}" \
+        ${HF_TOKEN:+--env HF_TOKEN="${HF_TOKEN}"} \
+        ${HF_TOKEN:+--env HUGGINGFACE_HUB_TOKEN="${HF_TOKEN}"} \
+        "${VLLM_SIF}" \
+        vllm serve "${PRM_MODEL}" \
+            --host 127.0.0.1 \
+            --port "${PRM_PORT}" \
+            --download-dir /cache/hf \
+            --gpu-memory-utilization 0.85 \
+            --max-model-len 4096 \
+            --max-num-seqs 128 \
+            --disable-log-requests \
         > "${RUN_DIR}/vllm_prm.log" 2>&1 &
-    PIDS+=("$!")
+
+    PRM_PID=$!
+    PIDS+=("${PRM_PID}")
 fi
 
 wait_healthy "http://127.0.0.1:${GEN_PORT}" "generator" 900
@@ -380,20 +426,29 @@ log "starting DCGM sampler (GPUs 0-2, 200ms)"
 PIDS+=($!)
 
 log "starting legacy vLLM monitor"
-python scripts/monitor_vllm.py --url "http://127.0.0.1:${GEN_PORT}" \
-    --output "${RUN_DIR}/vllm_monitor.csv" &
-PIDS+=($!)
+(
+	cd "${RUN_DIR}"
+	python "${PROJECT_ROOT}/scripts/monitor_vllm.py"
+) > "${RUN_DIR}/vllm_monitor.log" 2>&1 &
+
+MONITOR_PID=$!
+PIDS+=("${MONITOR_PID}")
 sleep 2
 
+python scripts/monitor_vllm.py --url http://127.0.0.1:18001 --output "${RUN_DIR}/vllm_monitor_prm.csv" &
+PIDS+=($!)
+
 # ------------------------- 7. CONTROLLER RUN ------------------------------- #
+
 log "starting controller (pipelined, HF PRM on physical GPU 1)"
 export EXP_ROOT="${PROJECT_ROOT}"
 export TOT_OUT_DIR="${RUN_DIR}"
-export PRM_CONFIG="${PROJECT_ROOT}/configs/contract/dpts_match.yaml"
+export PRM_CONFIG="${RUN_DIR}/config_snapshot.yaml"
+export PRM_VLLM_URL="http://127.0.0.1:18001"
 export MODEL_ID="${GEN_MODEL}"
 export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
 set +e
-CUDA_VISIBLE_DEVICES=1 python scripts/run_tierA_batched.py \
+CUDA_VISIBLE_DEVICES="" python scripts/run_tierA_batched.py \
     --vllm_url "http://127.0.0.1:${GEN_PORT}" \
     --dataset_path "${DATASET}" \
     --batch_problems "${BATCH_PROBLEMS}" \
@@ -409,6 +464,103 @@ CUDA_VISIBLE_DEVICES=1 python scripts/run_tierA_batched.py \
     2>&1 | tee "${RUN_DIR}/controller.log"
 CTRL_EXIT=${PIPESTATUS[0]}
 set -e
+
+CTRL_EXIT=${PIPESTATUS[0]}
+set -e
+
+
+# ------------------------- 8. KNEE SWEEPS --------------------------------- #
+#
+# IMPORTANT:
+# These run only AFTER the controller has completely finished.
+# Therefore synthetic knee traffic cannot contaminate controller measurements.
+#
+if [[ "${RUN_KNEE}" == "1" && ${CTRL_EXIT} -eq 0 ]]; then
+
+    log "controller finished; beginning standalone knee characterization"
+
+    # Give outstanding monitoring / HTTP activity a moment to settle.
+    sleep 5
+
+    # -----------------------------------------------------------------------
+    # Generator knee
+    # -----------------------------------------------------------------------
+    log "checking generator before knee sweep"
+
+    if curl -sf --noproxy '*' \
+        "http://127.0.0.1:${GEN_PORT}/health" >/dev/null; then
+
+        log "running generator knee: prompt_tokens=${GEN_KNEE_PROMPT_TOKENS}"
+
+        set +e
+        python -u scripts/find_knee.py \
+            --url "http://127.0.0.1:${GEN_PORT}" \
+            --model "${GEN_MODEL}" \
+            --shape gen \
+            --prompt_tokens "${GEN_KNEE_PROMPT_TOKENS}" \
+            --out "${RUN_DIR}/knee_gen.csv" \
+            2>&1 | tee "${RUN_DIR}/knee_gen.log"
+
+        KNEE_GEN_EXIT=${PIPESTATUS[0]}
+        set -e
+
+        if [[ ${KNEE_GEN_EXIT} -ne 0 ]]; then
+            log "WARN: generator knee failed (exit=${KNEE_GEN_EXIT})"
+        else
+            log "generator knee completed"
+        fi
+
+    else
+        log "WARN: generator unhealthy; skipping generator knee"
+    fi
+
+
+    # Let generator synthetic load settle before probing the other GPU.
+    sleep 5
+
+
+    # -----------------------------------------------------------------------
+    # PRM knee
+    # -----------------------------------------------------------------------
+    if [[ "${PRM_VLLM}" == "1" ]]; then
+
+        log "checking PRM server before knee sweep"
+
+        if curl -sf --noproxy '*' \
+            "http://127.0.0.1:${PRM_PORT}/health" >/dev/null; then
+
+            log "running PRM knee: prompt_tokens=${PRM_KNEE_PROMPT_TOKENS}"
+
+            set +e
+            python -u scripts/find_knee.py \
+                --url "http://127.0.0.1:${PRM_PORT}" \
+                --model "${PRM_MODEL}" \
+                --shape prm \
+                --prompt_tokens "${PRM_KNEE_PROMPT_TOKENS}" \
+                --out "${RUN_DIR}/knee_prm.csv" \
+                2>&1 | tee "${RUN_DIR}/knee_prm.log"
+
+            KNEE_PRM_EXIT=${PIPESTATUS[0]}
+            set -e
+
+            if [[ ${KNEE_PRM_EXIT} -ne 0 ]]; then
+                log "WARN: PRM knee failed (exit=${KNEE_PRM_EXIT})"
+            else
+                log "PRM knee completed"
+            fi
+
+        else
+            log "WARN: PRM vLLM server unhealthy; skipping PRM knee"
+        fi
+
+    else
+        log "PRM_VLLM=0; skipping PRM knee"
+    fi
+
+    log "knee characterization finished"
+fi
+
+
 
 # ------------------------- 8. WRAP UP -------------------------------------- #
 if [[ ${CTRL_EXIT} -eq 0 ]]; then

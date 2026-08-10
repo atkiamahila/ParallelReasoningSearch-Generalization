@@ -4,8 +4,11 @@ from src.prm.math_shepherd import MathShepherdPRM
 from src.prm.qwen_prm import QwenPRM
 from src.prm.format_steps import to_step_tagged
 
+from src.prm.vllm_shepherd import VLLMShepherdPRM   
+
 PRM_REGISTRY = {
     "math_shepherd": MathShepherdPRM,
+    "math_shepherd_vllm": VLLMShepherdPRM,      
     "qwen": QwenPRM,
 }
 
@@ -46,7 +49,7 @@ class PRMScorer:
         if self.mini_step:
             # SSDP mini-step style: no explicit tagging, dense per-token scores
             scores = self.prm.step_scores(question, completion)
-        elif self.backend == "math_shepherd":
+        elif self.backend in ("math_shepherd", "math_shepherd_vllm"):
             # Classic Math-Shepherd step PRM needs explicit step tags
             tagged = to_step_tagged(completion, self.step_tag)
             scores = self.prm.step_scores(question, tagged)
@@ -63,7 +66,7 @@ class PRMScorer:
 
         if self.mini_step:
             prepped = list(completions)
-        elif self.backend == "math_shepherd":
+        elif self.backend in ("math_shepherd", "math_shepherd_vllm"):
             prepped = [to_step_tagged(c, self.step_tag) for c in completions]
         else:
             prepped = list(completions)

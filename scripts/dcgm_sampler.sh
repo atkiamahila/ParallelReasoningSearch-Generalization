@@ -32,7 +32,7 @@
 set -euo pipefail
 
 OUT="${1:?usage: dcgm_sampler.sh OUTFILE [INTERVAL_MS] [GPU_IDS]}"
-INTERVAL_MS="${2:-200}"
+INTERVAL_MS="${2:-100}"
 GPUS="${3:-}"
 
 FIELDS="1002,1003,1004,1005,252,155"
