@@ -46,8 +46,8 @@ dpts_config:
 
 llm_config:
   # match DPTS run
-  max_new_tokens_per_expand: 100
-  max_new_tokens: 100
+  max_new_tokens_per_expand: 200
+  max_new_tokens: 200
   do_sample: true
   num_beams: 1
   temperature: 1.0

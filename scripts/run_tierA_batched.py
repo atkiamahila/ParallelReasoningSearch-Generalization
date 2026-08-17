@@ -208,7 +208,8 @@ def main():
 
             "top_p": 0.9,
 
-            "max_new_tokens": 100,
+            "max_new_tokens": 200, #safety cap now
+            "stop": ["\n## Step"],
 
             **raw_cfg.get("generator", {}) # Override with yaml if present
 
@@ -365,7 +366,7 @@ def main():
             #if obj.get("id") in TARGET_SET:
                 #problems.append(obj)
 
-    problems = problems[:100]
+    problems = problems[:50]
 
 
     # RUN BATCHED SEARCH

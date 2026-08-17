@@ -40,6 +40,10 @@ class VLLMBackend:
 
         if sampling.get("return_logprobs", False):
             payload["logprobs"] = int(sampling.get("logprobs_k", 1))
+        if sampling.get("stop"):
+            payload["stop"] = list(sampling["stop"])
+        if sampling.get("include_stop_str_in_output"):
+            payload["include_stop_str_in_output"] = True
 
         t0 = time.time()
         #print("[DEBUG] POST", url, "n=", payload.get("n"), "logprobs=", payload.get("logprobs", None), "prompts=", len(prompts))

@@ -44,13 +44,13 @@ GEN_PORT=18000
 PRM_PORT=18001
 PRM_VLLM="${PRM_VLLM:-1}"                   # 1 = also launch vLLM PRM server (GPU 2)
 GEN_GPU_MEM_UTIL=0.90                       # dedicated GPU -> generous KV
-DATASET="data/gsm8k_test_first50.jsonl"     # small slice for smoke
+DATASET="data/math500_gsm8k_format.jsonl"     # small slice for smoke
 BATCH_PROBLEMS=1
 BUDGET_TIME=60
 BASE_SEED=42
 PIPE_CONCURRENCY=64
 SEARCH_WIDTH=8
-SEARCH_BRANCHING=8
+SEARCH_BRANCHING=1
 
 # Knee characterization
 RUN_KNEE="${RUN_KNEE:-1}"
@@ -64,6 +64,17 @@ RUN_NAME="${1:-smoke_pipelined}"
 TS=$(date +"%Y%m%d_%H%M%S")
 RUN_DIR="${PROJECT_ROOT}/runlogs/${TS}_${RUN_NAME}"
 mkdir -p "${RUN_DIR}"
+
+snapshot_vllm_metrics () {
+    local port="$1"
+    local outfile="$2"
+
+    curl -fsS --max-time 10 \
+        "http://127.0.0.1:${port}/metrics" \
+        > "${outfile}" || {
+            echo "[WARN] failed to snapshot metrics from port ${port}"
+        }
+}
 
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "${RUN_DIR}/launcher.log"; }
 
@@ -352,7 +363,8 @@ apptainer exec --nv \
         --gpu-memory-utilization "${GEN_GPU_MEM_UTIL}" \
         --enable-prefix-caching \
         --max-model-len 4096 \
-        --max-num-seqs 128 \
+        --max-num-seqs 512 \
+	--max-num-batched-tokens 16384 \
         --disable-log-requests \
     > "${RUN_DIR}/vllm_gen.log" 2>&1 &
 
@@ -399,7 +411,9 @@ if [[ "${PRM_VLLM}" == "1" ]]; then
             --download-dir /cache/hf \
             --gpu-memory-utilization 0.85 \
             --max-model-len 4096 \
-            --max-num-seqs 128 \
+            --max-num-seqs 256 \
+	    --no-enable-prefix-caching \
+	    --max-num-batched-tokens 16384 \
             --disable-log-requests \
         > "${RUN_DIR}/vllm_prm.log" 2>&1 &
 
@@ -440,6 +454,14 @@ PIDS+=($!)
 
 # ------------------------- 7. CONTROLLER RUN ------------------------------- #
 
+echo "[$(date +%T)] taking pre-controller vLLM metric snapshots"
+
+snapshot_vllm_metrics "${GEN_PORT}" \
+    "${RUN_DIR}/metrics_gen_before.prom"
+
+snapshot_vllm_metrics "${PRM_PORT}" \
+    "${RUN_DIR}/metrics_prm_before.prom"
+
 log "starting controller (pipelined, HF PRM on physical GPU 1)"
 export EXP_ROOT="${PROJECT_ROOT}"
 export TOT_OUT_DIR="${RUN_DIR}"
@@ -469,97 +491,13 @@ CTRL_EXIT=${PIPESTATUS[0]}
 set -e
 
 
-# ------------------------- 8. KNEE SWEEPS --------------------------------- #
-#
-# IMPORTANT:
-# These run only AFTER the controller has completely finished.
-# Therefore synthetic knee traffic cannot contaminate controller measurements.
-#
-if [[ "${RUN_KNEE}" == "1" && ${CTRL_EXIT} -eq 0 ]]; then
+echo "[$(date +%T)] taking post-controller vLLM metric snapshots"
 
-    log "controller finished; beginning standalone knee characterization"
+snapshot_vllm_metrics "${GEN_PORT}" \
+    "${RUN_DIR}/metrics_gen_after.prom"
 
-    # Give outstanding monitoring / HTTP activity a moment to settle.
-    sleep 5
-
-    # -----------------------------------------------------------------------
-    # Generator knee
-    # -----------------------------------------------------------------------
-    log "checking generator before knee sweep"
-
-    if curl -sf --noproxy '*' \
-        "http://127.0.0.1:${GEN_PORT}/health" >/dev/null; then
-
-        log "running generator knee: prompt_tokens=${GEN_KNEE_PROMPT_TOKENS}"
-
-        set +e
-        python -u scripts/find_knee.py \
-            --url "http://127.0.0.1:${GEN_PORT}" \
-            --model "${GEN_MODEL}" \
-            --shape gen \
-            --prompt_tokens "${GEN_KNEE_PROMPT_TOKENS}" \
-            --out "${RUN_DIR}/knee_gen.csv" \
-            2>&1 | tee "${RUN_DIR}/knee_gen.log"
-
-        KNEE_GEN_EXIT=${PIPESTATUS[0]}
-        set -e
-
-        if [[ ${KNEE_GEN_EXIT} -ne 0 ]]; then
-            log "WARN: generator knee failed (exit=${KNEE_GEN_EXIT})"
-        else
-            log "generator knee completed"
-        fi
-
-    else
-        log "WARN: generator unhealthy; skipping generator knee"
-    fi
-
-
-    # Let generator synthetic load settle before probing the other GPU.
-    sleep 5
-
-
-    # -----------------------------------------------------------------------
-    # PRM knee
-    # -----------------------------------------------------------------------
-    if [[ "${PRM_VLLM}" == "1" ]]; then
-
-        log "checking PRM server before knee sweep"
-
-        if curl -sf --noproxy '*' \
-            "http://127.0.0.1:${PRM_PORT}/health" >/dev/null; then
-
-            log "running PRM knee: prompt_tokens=${PRM_KNEE_PROMPT_TOKENS}"
-
-            set +e
-            python -u scripts/find_knee.py \
-                --url "http://127.0.0.1:${PRM_PORT}" \
-                --model "${PRM_MODEL}" \
-                --shape prm \
-                --prompt_tokens "${PRM_KNEE_PROMPT_TOKENS}" \
-                --out "${RUN_DIR}/knee_prm.csv" \
-                2>&1 | tee "${RUN_DIR}/knee_prm.log"
-
-            KNEE_PRM_EXIT=${PIPESTATUS[0]}
-            set -e
-
-            if [[ ${KNEE_PRM_EXIT} -ne 0 ]]; then
-                log "WARN: PRM knee failed (exit=${KNEE_PRM_EXIT})"
-            else
-                log "PRM knee completed"
-            fi
-
-        else
-            log "WARN: PRM vLLM server unhealthy; skipping PRM knee"
-        fi
-
-    else
-        log "PRM_VLLM=0; skipping PRM knee"
-    fi
-
-    log "knee characterization finished"
-fi
-
+snapshot_vllm_metrics "${PRM_PORT}" \
+    "${RUN_DIR}/metrics_prm_after.prom"
 
 
 # ------------------------- 8. WRAP UP -------------------------------------- #
