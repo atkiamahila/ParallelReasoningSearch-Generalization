@@ -16,12 +16,11 @@ from transformers import AutoTokenizer
 
 #from tot_harness.backend_vllm import VLLMBackend
 from tot_harness.embedder_backend import VLLMEmbedder
-
 from tot_harness.backend_vllm import VLLMBackend as VLLMBackend
 from tot_harness.batched_controller import run_batched_tot
 from tot_harness.voting import ALL_METHODS
 from tot_harness.scorer_prm import PRMScorer 
-
+from src.prm.vllm_shepherd_incremental import VLLMShepherdIncremental
 
 # A simple wrapper if you don't have a specific TokenCounter class
 
@@ -97,6 +96,21 @@ def main():
         type=int,
         default=42,
         help="Base seed; per-request seeds are derived from it",
+    )
+    parser.add_argument(
+        "--prm_mode",
+        choices=["full", "incremental"],
+        default="full",
+    ) 
+    parser.add_argument(
+        "--prm_url",
+        default=os.environ.get("PRM_VLLM_URL", "http://127.0.0.1:18001"),
+    )
+
+    parser.add_argument(
+        "--prm_incremental_workers",
+        type=int,
+        default=32,
     )
 
 
@@ -274,6 +288,7 @@ def main():
 
     prm_cfg = cfg["prm"]
 
+
     prm_device = prm_cfg.get("device", "cuda:0")    
     scorer = PRMScorer(
             backend=prm_cfg.get("backend", "math_shepherd"),
@@ -291,6 +306,39 @@ def main():
             #genprm_samples=int(prm_cfg.get("genprm_samples", 1)),
         )
     print(f"[PRM] backend={prm_cfg.get('backend')} model={prm_cfg['model_id']} Good Token={prm_cfg['good_token']}")
+    incremental_scorer = None
+
+    if args.prm_mode == "incremental":
+        aggregation = prm_cfg.get("aggregation", "min")
+        if aggregation != "min":
+            raise ValueError(
+                f"Incremental PRM currently requires aggregation='min'; got {aggregation!r}"
+            )
+
+        incremental_scorer = VLLMShepherdIncremental(
+            model_id=prm_cfg["model_id"],
+            base_url=args.prm_url,
+            step_tag=prm_cfg.get("step_tag", "ки"),
+            good_token=prm_cfg.get("good_token", "+"),
+            bad_token=prm_cfg.get("bad_token", "-"),
+
+            # Gate 0 result: concat failed 416/416 seams.
+            ids_mode="retok",
+
+            max_workers=args.prm_incremental_workers,
+        )
+
+        print(
+            "[PRM] mode=incremental "
+            "ids_mode=retok "
+            f"url={args.prm_url} "
+            f"good_id={incremental_scorer._good_id} "
+            f"bad_id={incremental_scorer._bad_id} "
+            f"workers={args.prm_incremental_workers}",
+            flush=True,
+        )
+    else:
+        print("[PRM] mode=full", flush=True)
 
     verifier = None
     vcfg = cfg["dpts_config"].get("verifier", {}) or {}
@@ -401,6 +449,8 @@ def main():
         async_backend=async_backend,
         verifier=verifier,
         embedder=embedder,
+        incremental_scorer=incremental_scorer,
+        prm_mode=args.prm_mode,
 
     )
 

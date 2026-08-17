@@ -462,6 +462,10 @@ class Node:
     step_scores: List[float]= field(default_factory=list)
     times_expanded: int = 0
     is_terminal_candidate: bool = False
+    prm_ids: Optional[List[int]] = None
+    prm_steps: List[str] = field(default_factory=list)
+    prm_step_score: Optional[float] = None
+    prm_agg: Optional[float] = None
 
 def _path_ids(nodes: Dict[str, Node], leaf_id: str) -> List[str]:
 
@@ -1665,6 +1669,8 @@ def run_batched_tot(
     batch_problems: int = 10,
     batch_metrics_f=None,
     metrics_url: Optional[str] = None,
+    prm_mode: str = "full",
+    incremental_scorer=None,
     async_backend=None,
 
 ):
@@ -1681,6 +1687,12 @@ def run_batched_tot(
     # and the start of the next one.
     last_batch_post_t = None
     last_batch_id = None
+    if prm_mode == "incremental" and incremental_scorer is None:
+        raise ValueError(
+            "prm_mode='incremental' requires incremental_scorer"
+        )
+
+    print(f"[CONTROLLER] prm_mode={prm_mode}", flush=True)
     
 
     # 1. Initialize States
@@ -1702,8 +1714,33 @@ def run_batched_tot(
         while len(active_states) < batch_problems and queue_problems:
 
             p = queue_problems.pop(0)
+            state = ProblemState(
+                p,
+                cfg,
+                log_f,
+                agg_f,
+                agg_stats,
+                verifier=verifier,
+            )
 
-            active_states.append(ProblemState(p, cfg, log_f,agg_f,agg_stats,verifier=verifier))
+            if prm_mode == "incremental":
+                root = state.nodes["root"]
+
+                # PRM sees the question, not the generator's instruction prompt.
+                root.prm_ids = incremental_scorer.encode_question(state.question)
+                root.prm_steps = []
+                root.prm_step_score = None
+
+                # Identity element for min aggregation.
+                root.prm_agg = float("inf")
+                if not root.prm_ids:
+                    raise RuntimeError(
+                            f"Failed to initialize root PRM ids "
+                            f"for problem={state.id}"
+                        )
+
+
+            active_states.append(state)
 
     
 
@@ -2194,91 +2231,150 @@ def run_batched_tot(
 
 
             # --- PHASE 2.5: BATCHED PRM SCORING ---
-            #prm_batch_keys, prm_batch_questions, prm_batch_solutions = [], [], []
-            #gen_toks_cache, prm_score_cache, prm_chars_cache = {}, {}, {}
             prm_batch_keys = []
             prm_batch_questions = []
             prm_batch_solutions = []
+
+            # Incremental mode sends cumulative token-id prompts.
+            prm_batch_ids = []
+            prm_incr_cache = {}
+
             gen_toks_cache = {}
             prm_score_cache = {}
             prm_chars_cache = {}
 
-            if pipelined_prm_done:
-                gen_toks_cache = _pipe_gen_toks_cache
-                prm_score_cache = _pipe_prm_score_cache
-                prm_batch_wall_s = 0.0
-                total_chars = 1
-                touched_states = []
-                seen_state_ids = set()
+            for req_idx, res in enumerate(gen_results):
+                state_b, parent_b = request_map[req_idx]
+                context_b = parent_b.prompt + parent_b.completion
 
-                for state_b, _parent_b in request_map:
-                    state_identity = id(state_b)
-                    if state_identity in seen_state_ids:
+                for j, child_text in enumerate(list(res.texts)):
+                    key = (req_idx, j)
+
+                    try:
+                        gt = token_counter.count_generated_tokens_delta(
+                    context_b, child_text
+                        )
+                    except Exception:
+                        gt = 0
+
+                    gen_toks_cache[key] = gt
+
+                    if gt == 0 or is_bad_child_completion(child_text):
                         continue
 
-                    seen_state_ids.add(state_identity)
-                    touched_states.append(state_b)
-
-                if len(touched_states) != 1:
-                    raise RuntimeError(
-                        "Current pipeline per-problem PRM timing expects "
-                        f"batch_problems=1, but found {len(touched_states)} states"
+                    # Keep existing full-solution construction.
+                    # We still use this for baseline scoring + diagnostics.
+                    full_b = context_b + child_text
+                    sol_b = (
+                        full_b[state_b.prompt_len:]
+                        if len(full_b) > state_b.prompt_len
+                        else child_text
                     )
 
-                pipeline_state = touched_states[0]
+                    prm_batch_keys.append(key)
+                    prm_chars_cache[key] = len(sol_b or "")
 
-                pipeline_state.time_prm_busy_s += batch_prm_busy_s
-                pipeline_state.total_prm_time += batch_prm_tail_s
-
-            
-            if not pipelined_prm_done:
-                for req_idx, res in enumerate(gen_results):
-                    state_b, parent_b = request_map[req_idx]
-                    context_b = parent_b.prompt + parent_b.completion
-                    for j, child_text in enumerate(list(res.texts)):
-                        try:
-                            gt = token_counter.count_generated_tokens_delta(context_b, child_text)
-                        except Exception:
-                            gt = 0
-                        gen_toks_cache[(req_idx, j)] = gt
-                        if gt == 0 or is_bad_child_completion(child_text):
-                            continue
-                        full_b = context_b + child_text
-                        sol_b = (full_b[state_b.prompt_len:]
-                                if len(full_b) > state_b.prompt_len else child_text)
-                        prm_batch_keys.append((req_idx, j))
+                    if prm_mode == "full":
                         prm_batch_questions.append(state_b.question)
                         prm_batch_solutions.append(sol_b)
-                        prm_chars_cache[(req_idx, j)] = len(sol_b or "")
 
-            if not pipelined_prm_done:
-                prm_batch_wall_s = 0.0
-                total_chars = 1
+                    else:
+                        # ---- incremental RETOK path ----
+                        if parent_b.prm_ids is None or parent_b.prm_agg is None:
+                            raise RuntimeError(
+                                f"Missing incremental PRM state on parent "
+                                f"problem={state_b.id} node={parent_b.node_id}"
+                            )
+
+                        steps_b = list(parent_b.prm_steps) + [child_text]
+
+                        child_ids = incremental_scorer.child_ids(
+                            parent_ids=parent_b.prm_ids,
+                            question=state_b.question,
+                            steps_through_child=steps_b,
+                        )
+
+                        # Gate-0 SEAM-A invariant. Keep this enabled for these runs.
+                        plen = len(parent_b.prm_ids)
+                        if child_ids[:plen] != parent_b.prm_ids:
+                            raise RuntimeError(
+                                f"Incremental PRM prefix violation: "
+                                f"problem={state_b.id} "
+                                f"parent={parent_b.node_id} "
+                                f"parent_tokens={plen} "
+                                f"child_tokens={len(child_ids)}"
+                            )
+
+                        prm_batch_ids.append(child_ids)
+
+                        prm_incr_cache[key] = {
+                            "ids": child_ids,
+                            "steps": steps_b,
+                            "parent_tokens": plen,
+                            "child_tokens": len(child_ids),
+                            "new_tokens": len(child_ids) - plen,
+                        }
+
+
+            prm_batch_wall_s = 0.0
+            total_chars = 1
 
             if prm_batch_keys:
                 _p0 = time.time()
 
-                try:
-                    scored = scorer.score_batch(
-                        prm_batch_questions,
-                        prm_batch_solutions,
+                if prm_mode == "full":
+                    try:
+                        scored = scorer.score_batch(
+                            prm_batch_questions,
+                            prm_batch_solutions,
+                        )
+                    except Exception as e:
+                        print(f"Batched Scoring Error: {e}")
+                        scored = [None] * len(prm_batch_keys)
+
+                    for k, v in zip(prm_batch_keys, scored):
+                        prm_score_cache[k] = v
+
+                else:
+                    # Separate requests, issued concurrently.
+                    # vLLM does the batching/APC reuse server-side.
+                    step_scores = incremental_scorer.score_steps_batch(
+                        prm_batch_ids
                     )
-                except Exception as e:
-                    print(f"Batched Scoring Error: {e}")
-                    scored = [None] * len(prm_batch_keys)
+
+                    if len(step_scores) != len(prm_batch_keys):
+                        raise RuntimeError(
+                            f"Incremental PRM batch length mismatch: "
+                            f"scores={len(step_scores)} "
+                            f"keys={len(prm_batch_keys)}"
+                        )
+
+                    for k, step_score in zip(prm_batch_keys, step_scores):
+                        req_idx, _ = k
+                        _, parent_b = request_map[req_idx]
+
+                        step_score = float(step_score)
+
+                        if not math.isfinite(step_score):
+                            raise RuntimeError(
+                                f"Non-finite incremental PRM score at key={k}: "
+                                f"{step_score}"
+                            )
+
+                        agg_score = min(
+                            float(parent_b.prm_agg),
+                            step_score,
+                        )
+
+                        prm_score_cache[k] = agg_score
+
+                        prm_incr_cache[k]["step_score"] = step_score
+                        prm_incr_cache[k]["agg_score"] = agg_score
 
                 prm_batch_wall_s = time.time() - _p0
                 batch_prm_time_s += prm_batch_wall_s
-                batch_prm_busy_s += prm_batch_wall_s
-                batch_prm_tail_s += prm_batch_wall_s
 
-                request_map[prm_batch_keys[0][0]][0].total_prm_batches += 1
-
-                for k, v in zip(prm_batch_keys, scored):
-                    prm_score_cache[k] = v
-
-                total_chars = sum(prm_chars_cache.values()) or 1
-
+                total_chars = sum(prm_chars_cache.values()) or 1            
             round_finish_t = time.time()
             expired_states = set()
             for state, _ in request_map:
@@ -2397,19 +2493,69 @@ def run_batched_tot(
 
                     # PRM Scoring (precomputed in PHASE 2.5)
                     solution_chars = len(solution_so_far or "")
-                    cached = prm_score_cache.get((req_idx, j), None)
+                    key = (req_idx, j)
+                    cached = prm_score_cache.get(key, None)
+                    incr_rec = prm_incr_cache.get(key, None)
+
                     if cached is None:
                         s0 = time.time()
-                        try:
-                            prm_score = float(scorer.score(state.question, solution_so_far))
-                        except Exception as e:
-                            print(f"Scoring Error: {e}")
-                            prm_score = -1.0
+
+                        if prm_mode == "full":
+                            try:
+                                prm_score = float(
+                                    scorer.score(state.question, solution_so_far)
+                                )
+                            except Exception as e:
+                                print(f"Scoring Error: {e}")
+                                prm_score = -1.0
+
+                        else:
+                            # This should almost never execute because Phase 2.5
+                            # precomputes every valid child. Keep it correct rather
+                            # than silently falling back to full PRM.
+                            steps = list(parent_node.prm_steps) + [child_text]
+
+                            child_ids = incremental_scorer.child_ids(
+                                parent_ids=parent_node.prm_ids,
+                                question=state.question,
+                                steps_through_child=steps,
+                            )
+
+                            plen = len(parent_node.prm_ids)
+
+                            if child_ids[:plen] != parent_node.prm_ids:
+                                raise RuntimeError(
+                                    f"Incremental fallback prefix violation "
+                                    f"problem={state.id} parent={parent_node.node_id}"
+                                )
+
+                            step_score = float(
+                                incremental_scorer.score_step(child_ids)
+                            )
+
+                            prm_score = min(
+                                float(parent_node.prm_agg),
+                                step_score,
+                            )
+
+                            incr_rec = {
+                                "ids": child_ids,
+                                "steps": steps,
+                                "parent_tokens": plen,
+                                "child_tokens": len(child_ids),
+                                "new_tokens": len(child_ids) - plen,
+                                "step_score": step_score,
+                                "agg_score": prm_score,
+                            }
+
                         score_dt = time.time() - s0
-                        batch_prm_time_s += score_dt          # fallback only
+                        batch_prm_time_s += score_dt
+
                     else:
                         prm_score = float(cached)
-                        score_dt = prm_batch_wall_s * (solution_chars / total_chars)
+                        score_dt = prm_batch_wall_s * (
+                            solution_chars / total_chars
+                        )
                     state.total_prm_time += score_dt
                     state.total_prm_calls += 1
                     state.total_prm_chars += solution_chars
@@ -2451,7 +2597,28 @@ def run_batched_tot(
                         step_scores=[], # PRM usually gives one float, list if granular
 
                         generated_tokens=gen_toks,
-                        created_at_iter=state.iter
+                        created_at_iter=state.iter,
+
+                        prm_ids=(
+                            incr_rec["ids"]
+                            if prm_mode == "incremental"
+                            else None
+                        ),
+                        prm_steps=(
+                            incr_rec["steps"]
+                            if prm_mode == "incremental"
+                            else []
+                        ),
+                        prm_step_score=(
+                            incr_rec["step_score"]
+                            if prm_mode == "incremental"
+                            else None
+                        ),
+                        prm_agg=(
+                            prm_score
+                            if prm_mode == "incremental"
+                            else None
+                        ),
 
                     )
 
@@ -2611,6 +2778,32 @@ def run_batched_tot(
                         "depth": new_node.depth,
 
                         "prm_score": prm_score,
+                        "prm_step_score": (
+                            new_node.prm_step_score
+                            if prm_mode == "incremental"
+                            else None
+                        ),
+                        "prm_parent_tokens": (
+                            len(parent_node.prm_ids)
+                            if prm_mode == "incremental"
+                            else None
+                        ),
+                        "prm_child_tokens": (
+                            len(new_node.prm_ids)
+                            if prm_mode == "incremental"
+                            else None
+                        ),
+                        "prm_new_tokens": (
+                            len(new_node.prm_ids) - len(parent_node.prm_ids)
+                            if prm_mode == "incremental"
+                            else None
+                        ),
+                        "prm_prefix_stable": (
+                            new_node.prm_ids[:len(parent_node.prm_ids)]== parent_node.prm_ids
+                            if prm_mode == "incremental"
+                            else None
+                        ),
+
                         **nll_dbg,
                         "child_completion": child_text,
                         "child_extract_answer": extract_answer(child_text),
@@ -2739,6 +2932,7 @@ def run_batched_tot(
                         "dead_children": int(batch_dead_children),
                         "new_candidates": int(batch_new_candidates),
                         "touched_problem_ids": [str(s.id) for s in unique_states_touched],
+                        "prm_mode": prm_mode,
                     }
                 batch_metrics_f.write(json.dumps(post_rec) + "\n")
                 batch_metrics_f.flush()

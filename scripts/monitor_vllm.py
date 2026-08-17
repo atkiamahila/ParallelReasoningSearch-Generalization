@@ -4,7 +4,7 @@ import time
 import json
 from datetime import datetime
 import csv
-
+import argparse
 def monitor_vllm_continuously(metrics_url="http://127.0.0.1:18000/metrics", 
                               output_file="vllm_monitor.csv",
                               interval=0.1):
@@ -66,5 +66,35 @@ def monitor_vllm_continuously(metrics_url="http://127.0.0.1:18000/metrics",
                 print(f"\nError: {e}")
                 time.sleep(1)
 
+
 if __name__ == "__main__":
-    monitor_vllm_continuously()
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--url",
+        default="http://127.0.0.1:18000",
+        help="vLLM server base URL",
+    )
+    parser.add_argument(
+        "--output",
+        default="vllm_monitor.csv",
+        help="Output CSV path",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=0.5,
+        help="Polling interval in seconds",
+    )
+    args = parser.parse_args()
+
+    metrics_url = args.url.rstrip("/")
+    if not metrics_url.endswith("/metrics"):
+        metrics_url += "/metrics"
+
+    print(f"Metrics URL: {metrics_url}", flush=True)
+
+    monitor_vllm_continuously(
+        metrics_url=metrics_url,
+        output_file=args.output,
+        interval=args.interval,
+    )

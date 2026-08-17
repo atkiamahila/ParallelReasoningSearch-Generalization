@@ -49,7 +49,7 @@ Canonical text layout (must match the reference scorer EXACTLY):
 import math
 import os
 from typing import List, Optional, Sequence, Tuple
-
+from concurrent.futures import ThreadPoolExecutor
 import requests
 from transformers import AutoTokenizer
 
@@ -73,7 +73,8 @@ class VLLMShepherdIncremental:
         bad_token: str = "-",
         logprobs_k: int = 20,
         timeout_s: float = 300.0,
-        ids_mode: str = "concat",   # "concat" | "retok"  (gate 0 decides)
+        ids_mode: str = "retok",
+        max_workers: int = 32,
     ):
         assert ids_mode in ("concat", "retok")
         self.model_id = model_id
@@ -83,6 +84,7 @@ class VLLMShepherdIncremental:
         self.timeout_s = float(timeout_s)
         self.step_tag = step_tag
         self.ids_mode = ids_mode
+        self.max_workers = int(max_workers)
 
         # mirror VLLMShepherdPRM's id derivation verbatim
         self.tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=False)
@@ -185,6 +187,19 @@ class VLLMShepherdIncremental:
         m = max(lp_good, lp_bad)
         eg, eb = math.exp(lp_good - m), math.exp(lp_bad - m)
         return eg / (eg + eb)
+
+    def score_steps_batch(self, cumulative_ids_batch: List[List[int]]) -> List[float]:
+        """Score many child prefixes concurrently.
+
+        Each child remains a separate vLLM request so APC can match/reuse
+        that child's parent prefix. vLLM performs continuous batching server-side.
+        """
+        if not cumulative_ids_batch:
+            return []
+
+        workers = min(self.max_workers, len(cumulative_ids_batch))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            return list(ex.map(self.score_step, cumulative_ids_batch))
 
     def score_child(
         self,
