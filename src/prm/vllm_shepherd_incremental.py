@@ -158,13 +158,21 @@ class VLLMShepherdIncremental:
             "temperature": 0.0,
             "allowed_token_ids": [self._good_id, self._bad_id],
             "logprobs": 2,
-            "return_tokens_as_token_ids": True,
+            #"return_tokens_as_token_ids": True,
+            "add_special_tokens": False,
             
         }
-        r = self._session.post(
-            f"{self.base_url}/v1/completions", json=payload,
-            timeout=self.timeout_s,
-        )
+        try:
+            r = self._session.post(
+                f"{self.base_url}/v1/completions", json=payload,
+                timeout=self.timeout_s,
+            )
+        except requests.exceptions.ConnectionError:
+            r = requests.post(
+                    f"{self.base_url}/v1/completions",
+                    json=payload,
+                    timeout=self.timeout_s,
+                )
         r.raise_for_status()
         self.request_count += 1
         choice = r.json()["choices"][0]
@@ -177,6 +185,10 @@ class VLLMShepherdIncremental:
         bad_key = f"token_id:{self._bad_id}"
         lp_good = top.get(good_key)
         lp_bad = top.get(bad_key)
+        if lp_good is None:
+            lp_good = top.get(" +")
+        if lp_bad is None:
+            lp_bad = top.get(" -")
         if lp_good is None or lp_bad is None:
             self.miss_count += 1
             raise RuntimeError(

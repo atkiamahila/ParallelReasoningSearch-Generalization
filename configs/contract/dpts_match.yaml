@@ -63,7 +63,7 @@ generator:
   dtype: "bfloat16"
 
 prm:
-  backend: "math_shepherd"
+  backend: "math_shepherd_vllm"
   model_id: "peiyi9979/math-shepherd-mistral-7b-prm"
   prm_dtype: "float16"
   device: "cuda:0"

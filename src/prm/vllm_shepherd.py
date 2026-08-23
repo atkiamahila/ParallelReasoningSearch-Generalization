@@ -51,7 +51,7 @@ class VLLMShepherdPRM:
         bad_token: str = "-",
         mini_step: bool = False,
         base_url: Optional[str] = None,
-        prompt_logprobs_k: int = 20,
+        prompt_logprobs_k: int = 5,
         max_workers: int = 32,
         timeout_s: float = 300.0,
     ):
@@ -64,7 +64,7 @@ class VLLMShepherdPRM:
         self.model_id = model_id
         self.base_url = (base_url or os.environ.get("PRM_VLLM_URL", "http://127.0.0.1:18001")).rstrip("/")
         self.k = int(prompt_logprobs_k)
-        self.max_workers = int(max_workers)
+        self.max_workers = int(os.environ.get("PRM_VLLM_MAX_WORKERS", max_workers))
         self.timeout_s = float(timeout_s)
         self.step_tag = step_tag
         self.mini_step = False
