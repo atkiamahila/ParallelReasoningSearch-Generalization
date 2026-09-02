@@ -76,12 +76,14 @@ class VLLMShepherdPRM:
         self._good_id, self._bad_id = self.candidate_token_ids[0], self.candidate_token_ids[-1]
         # string forms for the trailing-tag path (completion top_logprobs are
         # keyed by token text, not id, in the OpenAI response format)
-        try:
-            self._good_str = self.tokenizer.convert_ids_to_tokens(self._good_id)
-            self._bad_str = self.tokenizer.convert_ids_to_tokens(self._bad_id)
-        except Exception:
-            self._good_str, self._bad_str = None, None
-
+        self._good_id = int(self._good_id)
+        self._bad_id = int(self._bad_id)
+        print(
+                f"[PRM INIT] good_id={self._good_id} "
+                f"bad_id={self._bad_id} "
+                f"step_tag_id={self.step_tag_id}",
+                flush=True,
+            )
         self._session = requests.Session()
         self.miss_count = 0     # '+'/'-' absent from top-K (diagnostic)
         self.request_count = 0
@@ -95,8 +97,9 @@ class VLLMShepherdPRM:
             "max_tokens": 1,
             "temperature": 0.0,
             "prompt_logprobs": self.k,   # vLLM extension to the OpenAI schema
-            "logprobs": self.k,          # first completion token: covers a
-                                         # step tag that ends the prompt
+            "allowed_token_ids": [self._good_id, self._bad_id],
+            "logprobs": 2,
+            "return_tokens_as_token_ids": True,
         }
         r = self._session.post(
             f"{self.base_url}/v1/completions", json=payload, timeout=self.timeout_s
@@ -119,27 +122,48 @@ class VLLMShepherdPRM:
         for t in range(n):
             if ids[t] != self.step_tag_id:
                 continue
+            lp_good = None
+            lp_bad = None
+            branch = None
+            available = None
             if t + 1 < len(plp):
+                branch = "prompt_logprobs"
                 # tag inside the prompt: next-token dist is id-keyed
                 entry = plp[t + 1]
                 if entry is None:
                     continue
+                available = list(entry.keys())
                 lp_good = self._lookup(entry, self._good_id)
                 lp_bad = self._lookup(entry, self._bad_id)
             else:
+                branch = "completion"
                 # tag is the LAST prompt token (to_step_tagged tags the final
                 # line too): the distribution after it is the completion's
                 # first-token top_logprobs, which are keyed by token text.
                 top = (((choice.get("logprobs") or {}).get("top_logprobs")) or [None])[0]
                 if not top:
                     self.miss_count += 1
-                    continue
-                lp_good = top.get(self._good_str)
-                lp_bad = top.get(self._bad_str)
+                    raise RuntimeError(
+                            "Missing completion top_logprobs after final step tag"
+                        )
+
+                good_key = f"token_id:{self._good_id}"
+                bad_key = f"token_id:{self._bad_id}"
+                lp_good = top.get(good_key)
+                lp_bad = top.get(bad_key)
             if lp_good is None or lp_bad is None:
                 self.miss_count += 1
-                lp_good = _MISS_LOGPROB if lp_good is None else lp_good
-                lp_bad = _MISS_LOGPROB if lp_bad is None else lp_bad
+                raise RuntimeError(
+                        f"Missing +/- PRM logits "
+                        f"branch={branch} "
+                        f"position={t} "
+                        f"good_id={self._good_id} "
+                        f"bad_id={self._bad_id} "
+                        f"available={available[:20] if available else available}"
+                    
+                    )
+
+                
             # restricted softmax over the pair == HF two-logit softmax
             m = max(lp_good, lp_bad)
             eg, eb = math.exp(lp_good - m), math.exp(lp_bad - m)

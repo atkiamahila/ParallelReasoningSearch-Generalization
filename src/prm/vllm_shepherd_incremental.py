@@ -158,7 +158,7 @@ class VLLMShepherdIncremental:
             "temperature": 0.0,
             "allowed_token_ids": [self._good_id, self._bad_id],
             "logprobs": 2,
-            #"return_tokens_as_token_ids": True,
+            "return_tokens_as_token_ids": True,
             "add_special_tokens": False,
             
         }

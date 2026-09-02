@@ -412,6 +412,7 @@ if [[ "${PRM_VLLM}" == "1" ]]; then
             --gpu-memory-utilization 0.85 \
             --max-model-len 4096 \
             --max-num-seqs 256 \
+	    --enable-prefix-caching \
 	    --max-num-batched-tokens 16384 \
             --disable-log-requests \
         > "${RUN_DIR}/vllm_prm.log" 2>&1 &
@@ -482,7 +483,7 @@ CUDA_VISIBLE_DEVICES="" python scripts/run_tierA_batched.py \
     --diversify_width "${SEARCH_WIDTH}" \
     --diversify_branching "${SEARCH_BRANCHING}" \
     --seed "${BASE_SEED}" \
-    --prm_mode incremental \
+    --prm_mode full \
     --prm_url http://127.0.0.1:18001
     2>&1 | tee "${RUN_DIR}/controller.log"
 CTRL_EXIT=${PIPESTATUS[0]}

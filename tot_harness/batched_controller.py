@@ -722,17 +722,14 @@ class ProblemState:
 
 
         # Root Node Setup
-
         self.root_prompt = (
-            "Please reason step by step. Write your solution as numbered steps, "
-            "each starting on a new line with \"## Step N:\". Write ONE step at a "
-            "time. When a step completes the solution, end that step with the "
-            "final answer on its own line between tags like this:\n"
-            "<<FINAL>> <answer> <</FINAL>>\n"
-            "For example: <<FINAL>> 90 <</FINAL>>\n"
-            "Do not output anything after that final line.\n\n"
+
+                "Please reason step by step, and ensure that the final answer includes the correct unit .Output format MUST be exactly one line at the end. Put your final answer on its own line between tags like this:\n <<FINAL>> <answer> <</FINAL>>  .For example : <<FINAL>> 90 <</FINAL>> \n Do not output anything after that final line.\n\n"
+
             f"{self.question}\n\nSolution:\n"
+
         )
+
 
         self.prompt_len = len(self.root_prompt)
 
