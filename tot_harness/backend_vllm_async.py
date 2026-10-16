@@ -19,6 +19,7 @@ Requires: aiohttp (pip install aiohttp) -- falls back to httpx if present.
 import asyncio
 import time
 import zlib
+import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -46,6 +47,23 @@ class AsyncGenResult:
     error: Optional[str] = None
     usage_completion_tokens: Optional[int] = None
 
+@dataclass
+class AsyncChildResult:
+    """
+    One completed streamed choice from an n-way completion request.
+    text is the COMPLETE accumulated text for that choice.
+    """
+    req_idx: int
+    choice_idx: int
+    text: str
+    time_llm_forward_s: float
+    token_logprobs: Optional[List[float]] = None
+    tokens: Optional[List[str]] = None
+    finish_reason: Optional[str] = None
+    t_send: float = 0.0
+    t_arrival: float = 0.0
+    seed: Optional[int] = None
+    error: Optional[str] = None
 
 def derive_seed(base_seed: int, tag: str) -> int:
     """Deterministic per-request seed from a stable tag (e.g. problem_id:parent_id:round)."""
@@ -61,12 +79,14 @@ class AsyncVLLMBackend:
         max_concurrency: int = 128,
         timeout_s: float = 600.0,
         base_seed: int = 42,
+        stream_children: bool = False,
     ):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.timeout_s = timeout_s
         self.base_seed = int(base_seed)
+        self.stream_children = bool(stream_children)
         self._sem = asyncio.Semaphore(max_concurrency)
         self._session = None  # created lazily inside the running loop
 
@@ -91,6 +111,8 @@ class AsyncVLLMBackend:
                     },
                 )
         return self._session
+    
+    
 
     async def close(self):
         if self._session is not None:
@@ -185,3 +207,211 @@ class AsyncVLLMBackend:
         res.time_llm_forward_s = t_arr - t_send
         res.seed = seed
         return res
+    async def generate_one_stream(
+        self,
+        req_idx: int,
+        prompt: str,
+        sampling: Dict[str, Any],
+        seed_tag: str,
+    ):
+        """
+        One parent's n-way expansion as ONE streaming HTTP request.
+
+        Yields AsyncChildResult immediately when each choice gets a
+        non-None finish_reason. Different choices may therefore become
+        available at different times.
+        """
+        session = await self._ensure_session()
+
+        seed = derive_seed(self.base_seed, seed_tag)
+        payload = self._payload(prompt, sampling, seed)
+        payload["stream"] = True
+
+        url = f"{self.base_url}/v1/completions"
+        n_choices = int(payload.get("n", 1))
+
+        # Accumulate streaming deltas independently for every choice.index.
+        text_buf = {i: "" for i in range(n_choices)}
+        lp_buf = {i: [] for i in range(n_choices)}
+        tok_buf = {i: [] for i in range(n_choices)}
+        finished = set()
+
+        def process_obj(obj):
+            ready = []
+
+            for c in obj.get("choices", []):
+                idx = int(c.get("index", 0))
+
+                if idx < 0 or idx >= n_choices:
+                    continue
+
+                text_buf[idx] += c.get("text", "") or ""
+
+                lp = c.get("logprobs")
+                if lp is not None:
+                    chunk_lp = lp.get("token_logprobs")
+                    chunk_toks = lp.get("tokens")
+
+                    if isinstance(chunk_lp, list):
+                        lp_buf[idx].extend(chunk_lp)
+
+                    if isinstance(chunk_toks, list):
+                        tok_buf[idx].extend(chunk_toks)
+
+                finish_reason = c.get("finish_reason")
+
+                if finish_reason is not None and idx not in finished:
+                    finished.add(idx)
+                    ready.append((idx, finish_reason))
+
+            return ready
+
+        async with self._sem:
+            t_send = time.monotonic()
+
+            try:
+                if _HTTP_LIB == "aiohttp":
+                    async with session.post(url, json=payload) as r:
+                        r.raise_for_status()
+
+                        while True:
+                            raw = await r.content.readline()
+
+                            if not raw:
+                                break
+
+                            line = raw.decode(
+                                "utf-8",
+                                errors="replace",
+                            ).strip()
+
+                            if not line.startswith("data:"):
+                                continue
+
+                            data_s = line[len("data:"):].strip()
+
+                            if data_s == "[DONE]":
+                                break
+
+                            if not data_s:
+                                continue
+
+                            obj = json.loads(data_s)
+
+                            for idx, finish_reason in process_obj(obj):
+                                t_arr = time.monotonic()
+
+                                yield AsyncChildResult(
+                                    req_idx=req_idx,
+                                    choice_idx=idx,
+                                    text=text_buf[idx],
+                                    time_llm_forward_s=t_arr - t_send,
+                                    token_logprobs=(
+                                        list(lp_buf[idx])
+                                        if lp_buf[idx]
+                                        else None
+                                    ),
+                                    tokens=(
+                                        list(tok_buf[idx])
+                                        if tok_buf[idx]
+                                        else None
+                                    ),
+                                    finish_reason=finish_reason,
+                                    t_send=t_send,
+                                    t_arrival=t_arr,
+                                    seed=seed,
+                                )
+
+                else:
+                    async with session.stream(
+                        "POST",
+                        url,
+                        json=payload,
+                    ) as r:
+                        r.raise_for_status()
+
+                        async for line in r.aiter_lines():
+                            line = line.strip()
+
+                            if not line.startswith("data:"):
+                                continue
+
+                            data_s = line[len("data:"):].strip()
+
+                            if data_s == "[DONE]":
+                                break
+
+                            if not data_s:
+                                continue
+
+                            obj = json.loads(data_s)
+
+                            for idx, finish_reason in process_obj(obj):
+                                t_arr = time.monotonic()
+
+                                yield AsyncChildResult(
+                                    req_idx=req_idx,
+                                    choice_idx=idx,
+                                    text=text_buf[idx],
+                                    time_llm_forward_s=t_arr - t_send,
+                                    token_logprobs=(
+                                        list(lp_buf[idx])
+                                        if lp_buf[idx]
+                                        else None
+                                    ),
+                                    tokens=(
+                                        list(tok_buf[idx])
+                                        if tok_buf[idx]
+                                        else None
+                                    ),
+                                    finish_reason=finish_reason,
+                                    t_send=t_send,
+                                    t_arrival=t_arr,
+                                    seed=seed,
+                                )
+
+            except Exception as e:
+                t_arr = time.monotonic()
+
+                yield AsyncChildResult(
+                    req_idx=req_idx,
+                    choice_idx=-1,
+                    text="",
+                    time_llm_forward_s=t_arr - t_send,
+                    t_send=t_send,
+                    t_arrival=t_arr,
+                    seed=seed,
+                    error=f"{type(e).__name__}: {e}",
+                )
+
+        # If the stream ended without a finish_reason for some choice,
+        # surface it explicitly instead of silently losing that child.
+        for idx in range(n_choices):
+            if idx not in finished:
+                t_arr = time.monotonic()
+
+                yield AsyncChildResult(
+                    req_idx=req_idx,
+                    choice_idx=idx,
+                    text=text_buf[idx],
+                    time_llm_forward_s=t_arr - t_send,
+                    token_logprobs=(
+                        list(lp_buf[idx])
+                        if lp_buf[idx]
+                        else None
+                    ),
+                    tokens=(
+                        list(tok_buf[idx])
+                        if tok_buf[idx]
+                        else None
+                    ),
+                    t_send=t_send,
+                    t_arrival=t_arr,
+                    seed=seed,
+                    error=(
+                        f"stream ended before finish_reason "
+                        f"for choice={idx}"
+                    ),
+                )
+    
+    

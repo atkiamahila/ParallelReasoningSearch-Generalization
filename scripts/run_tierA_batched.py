@@ -113,6 +113,25 @@ def main():
         default=32,
     )
 
+    parser.add_argument(
+        "--node_boundary",
+        choices=["step", "token"],
+        default="step",
+        help="How one tree node is terminated",
+    )
+
+    parser.add_argument(
+        "--node_tokens",
+        type=int,
+        default=100,
+        help="Per-node generation cap when --node_boundary token",
+    )
+    parser.add_argument(
+        "--stream_children",
+        action="store_true",
+        help="Stream finished n-way choices to the pipeline as soon as each finishes",
+    )
+
 
     args = parser.parse_args()
 
@@ -235,6 +254,25 @@ def main():
 
     }
 
+    if args.node_boundary == "step":
+        # Current step-wise behavior.
+        cfg["llm_config"]["max_new_tokens"] = 200
+        cfg["llm_config"]["stop"] = ["\n## Step"]
+        cfg["llm_config"]["include_stop_str_in_output"] = False
+
+    elif args.node_boundary == "token":
+        # Old token-boundary behavior.
+        cfg["llm_config"]["max_new_tokens"] = int(args.node_tokens)
+        cfg["llm_config"]["stop"] = []
+        cfg["llm_config"]["include_stop_str_in_output"] = False
+
+    print(
+        f"[NODE BOUNDARY] mode={args.node_boundary} "
+        f"max_new_tokens={cfg['llm_config']['max_new_tokens']} "
+        f"stop={cfg['llm_config']['stop']}",
+        flush=True,
+    )
+
     print(f"[BUDGET] dpts_config.max_new_tokens={cfg['dpts_config']['max_new_tokens']}")
 
     print(f"[top_m] dpts_config.max_new_tokens={cfg['dpts_config']['max_new_tokens']}")
@@ -275,6 +313,9 @@ def main():
             max_concurrency=int(
                 getattr(args, "pipeline_max_concurrency", 128)
             ),
+            stream_children=bool(
+                getattr(args, "stream_children", False)
+            ),  
             base_seed=int(getattr(args, "seed", 42)),
         )
 
@@ -285,27 +326,59 @@ def main():
 
 
     # Setup Scorer (PRM)
-
     prm_cfg = cfg["prm"]
 
+    prm_backend = prm_cfg.get(
+        "backend",
+        "math_shepherd",
+    )
 
-    prm_device = prm_cfg.get("device", "cuda:0")    
-    scorer = PRMScorer(
-            backend=prm_cfg.get("backend", "math_shepherd"),
+    if prm_backend == "math_shepherd_http":
+        from tot_harness.scorer_prm_http import HFPRMHTTPClient
+
+        scorer = HFPRMHTTPClient(
+            base_url=args.prm_url,
+        )
+
+        print(
+            f"[PRM] backend=math_shepherd_http "
+            f"url={args.prm_url}",
+            flush=True,
+        )
+
+    else:
+        prm_device = prm_cfg.get(
+            "device",
+            "cuda:0",
+        )
+
+        scorer = PRMScorer(
+            backend=prm_backend,
             prm_model_id=prm_cfg["model_id"],
             device=prm_device,
             prm_dtype=prm_cfg["prm_dtype"],
             step_tag=prm_cfg["step_tag"],
             good_token=prm_cfg["good_token"],
             bad_token=prm_cfg["bad_token"],
-            aggregation=prm_cfg.get("aggregation", "min"),
+            aggregation=prm_cfg.get(
+                "aggregation",
+                "min",
+            ),
             mini_step=False,
-            prm_batch_size=int(prm_cfg.get("prm_batch_size", 8))
-            #genprm_max_new_tokens=int(prm_cfg.get("genprm_max_new_tokens", 96)),
-            #genprm_temperature=float(prm_cfg.get("genprm_temperature", 0.0)),
-            #genprm_samples=int(prm_cfg.get("genprm_samples", 1)),
+            prm_batch_size=int(
+                prm_cfg.get(
+                    "prm_batch_size",
+                    8,
+                )
+            ),
         )
-    print(f"[PRM] backend={prm_cfg.get('backend')} model={prm_cfg['model_id']} Good Token={prm_cfg['good_token']}")
+        print(
+            f"[PRM] backend={prm_backend} "
+            f"model={prm_cfg['model_id']}",
+            flush=True,
+        )
+
+
     incremental_scorer = None
 
     if args.prm_mode == "incremental":

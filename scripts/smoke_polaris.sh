@@ -46,11 +46,32 @@ PRM_VLLM="${PRM_VLLM:-1}"                   # 1 = also launch vLLM PRM server (G
 GEN_GPU_MEM_UTIL=0.90                       # dedicated GPU -> generous KV
 DATASET="data/math500_gsm8k_format.jsonl"     # small slice for smoke
 BATCH_PROBLEMS=1
-BUDGET_TIME=60
+
+PRM_VLLM="${PRM_VLLM:-0}"
+HF_PRM_HTTP="${HF_PRM_HTTP:-0}"
+
+GEN_PORT="${GEN_PORT:-18000}"
+PRM_PORT="${PRM_PORT:-18001}"
+
+if [[ "${PRM_VLLM}" == "1" && "${HF_PRM_HTTP}" == "1" ]]; then
+    echo "[ERROR] PRM_VLLM and HF_PRM_HTTP cannot both be 1"
+    exit 1
+fi
+
+
+BUDGET_TIME="${BUDGET_TIME:-60}"
 BASE_SEED=42
 PIPE_CONCURRENCY=64
-SEARCH_WIDTH=4
-SEARCH_BRANCHING=4
+
+SEARCH_WIDTH="${SEARCH_WIDTH:-4}"
+SEARCH_BRANCHING="${SEARCH_BRANCHING:-4}"
+
+STREAM_CHILDREN="${STREAM_CHILDREN:-1}"
+NODE_BOUNDARY="${NODE_BOUNDARY:-step}"
+NODE_TOKENS="${NODE_TOKENS:-100}"
+PRM_MODE="${PRM_MODE:-full}"
+
+PRM_CONFIG_PATH="${PRM_CONFIG_PATH:-${PROJECT_ROOT}/configs/contract/dpts_match.yaml}"
 
 # Knee characterization
 RUN_KNEE="${RUN_KNEE:-1}"
@@ -64,6 +85,7 @@ RUN_NAME="${1:-smoke_pipelined}"
 TS=$(date +"%Y%m%d_%H%M%S")
 RUN_DIR="${PROJECT_ROOT}/runlogs/${TS}_${RUN_NAME}"
 mkdir -p "${RUN_DIR}"
+lfs setstripe -c 4 "$RUN_DIR"
 
 snapshot_vllm_metrics () {
     local port="$1"
@@ -287,7 +309,8 @@ pipeline stats in batch_metrics, DCGM timeline capture, metric-name audit.
 (fill in observations after the run)
 EOF
 echo "RUNNING" > "${RUN_DIR}/STATUS"
-cp "${PROJECT_ROOT}/configs/contract/dpts_match.yaml" \
+
+cp "${PRM_CONFIG_PATH}" \
    "${RUN_DIR}/config_snapshot.yaml"
 
 sed -i 's/backend: "math_shepherd"/backend: "math_shepherd_vllm"/' "${RUN_DIR}/config_snapshot.yaml"
@@ -419,6 +442,41 @@ if [[ "${PRM_VLLM}" == "1" ]]; then
 
     PRM_PID=$!
     PIDS+=("${PRM_PID}")
+
+elif [[ "${HF_PRM_HTTP}" == "1" ]]; then
+
+    log "starting HF HTTP PRM on GPU 2 :${PRM_PORT}"
+
+    CUDA_VISIBLE_DEVICES=2 \
+    python "${PROJECT_ROOT}/scripts/serve_hf_prm.py" \
+        --config "${PRM_CONFIG_PATH}" \
+        --host 127.0.0.1 \
+        --port "${PRM_PORT}" \
+        > "${RUN_DIR}/hf_prm_server.log" 2>&1 &
+
+    PIDS+=($!)
+
+    log "waiting for HF HTTP PRM..."
+
+    until curl -sf \
+        "http://127.0.0.1:${PRM_PORT}/health" \
+        >/dev/null; do
+
+        # Fail early if server died while loading.
+        if ! kill -0 "${PIDS[-1]}" 2>/dev/null; then
+            echo "[ERROR] HF PRM server died during startup"
+            tail -100 "${RUN_DIR}/hf_prm_server.log"
+            exit 1
+        fi
+
+        sleep 2
+    done
+
+    log "HF HTTP PRM healthy"
+
+else
+
+    log "using in-process HF PRM"    
 fi
 
 wait_healthy "http://127.0.0.1:${GEN_PORT}" "generator" 900
@@ -449,8 +507,18 @@ MONITOR_PID=$!
 PIDS+=("${MONITOR_PID}")
 sleep 2
 
-python scripts/monitor_vllm.py --url http://127.0.0.1:18001 --output "${RUN_DIR}/vllm_monitor_prm.csv" &
-PIDS+=($!)
+if [[ "${PRM_VLLM}" == "1" ]]; then
+    log "starting PRM vLLM monitor"
+
+    python "${PROJECT_ROOT}/scripts/monitor_vllm.py" \
+        --url "http://127.0.0.1:${PRM_PORT}" \
+        --output "${RUN_DIR}/vllm_monitor_prm.csv" \
+        > "${RUN_DIR}/vllm_monitor_prm.log" 2>&1 &
+
+    PIDS+=($!)
+else
+    log "HF PRM mode: skipping PRM vLLM monitor"
+fi
 
 # ------------------------- 7. CONTROLLER RUN ------------------------------- #
 
@@ -459,23 +527,43 @@ echo "[$(date +%T)] taking pre-controller vLLM metric snapshots"
 snapshot_vllm_metrics "${GEN_PORT}" \
     "${RUN_DIR}/metrics_gen_before.prom"
 
-snapshot_vllm_metrics "${PRM_PORT}" \
-    "${RUN_DIR}/metrics_prm_before.prom"
+if [[ "${PRM_VLLM}" == "1" ]]; then
+    snapshot_vllm_metrics "${PRM_PORT}" \
+        "${RUN_DIR}/metrics_prm_before.prom"
+fi
+
 
 log "starting controller (pipelined, HF PRM on physical GPU 1)"
 export EXP_ROOT="${PROJECT_ROOT}"
 export TOT_OUT_DIR="${RUN_DIR}"
-export PRM_CONFIG="${RUN_DIR}/config_snapshot.yaml"
+export PRM_CONFIG="${PRM_CONFIG_PATH}"
 export PRM_VLLM_URL="http://127.0.0.1:18001"
 export MODEL_ID="${GEN_MODEL}"
 export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
+STREAM_ARGS=()
+
+if [[ "${STREAM_CHILDREN}" == "1" ]]; then
+    STREAM_ARGS+=(--stream_children)
+fi
+
+
+if [[ "${PRM_VLLM}" == "1" || "${HF_PRM_HTTP}" == "1"  ]]; then
+    # PRM is served separately by vLLM; controller itself needs no GPU.
+    CONTROLLER_CUDA=""
+else
+    # HF PRM runs inside controller on physical GPU 1.
+    CONTROLLER_CUDA="1"
+fi
+
+
 set +e
-CUDA_VISIBLE_DEVICES="" python scripts/run_tierA_batched.py \
+CUDA_VISIBLE_DEVICES="${CONTROLLER_CUDA}" python scripts/run_tierA_batched.py \
     --vllm_url "http://127.0.0.1:${GEN_PORT}" \
     --dataset_path "${DATASET}" \
     --batch_problems "${BATCH_PROBLEMS}" \
     --budget_seconds "${BUDGET_TIME}" \
     --pipelined \
+    "${STREAM_ARGS[@]}" \
     --pipeline_max_concurrency "${PIPE_CONCURRENCY}" \
     --batch_width "${SEARCH_WIDTH}" \
     --discover_width "${SEARCH_WIDTH}" \
@@ -483,7 +571,9 @@ CUDA_VISIBLE_DEVICES="" python scripts/run_tierA_batched.py \
     --diversify_width "${SEARCH_WIDTH}" \
     --diversify_branching "${SEARCH_BRANCHING}" \
     --seed "${BASE_SEED}" \
-    --prm_mode full \
+    --node_boundary "${NODE_BOUNDARY}" \
+    --prm_mode "${PRM_MODE}" \
+    --node_tokens "${NODE_TOKENS}" \
     --prm_url http://127.0.0.1:18001
     2>&1 | tee "${RUN_DIR}/controller.log"
 CTRL_EXIT=${PIPESTATUS[0]}
@@ -498,9 +588,10 @@ echo "[$(date +%T)] taking post-controller vLLM metric snapshots"
 snapshot_vllm_metrics "${GEN_PORT}" \
     "${RUN_DIR}/metrics_gen_after.prom"
 
-snapshot_vllm_metrics "${PRM_PORT}" \
-    "${RUN_DIR}/metrics_prm_after.prom"
-
+if [[ "${PRM_VLLM}" == "1" ]]; then
+    snapshot_vllm_metrics "${PRM_PORT}" \
+        "${RUN_DIR}/metrics_prm_after.prom"
+fi
 
 # ------------------------- 8. WRAP UP -------------------------------------- #
 if [[ ${CTRL_EXIT} -eq 0 ]]; then

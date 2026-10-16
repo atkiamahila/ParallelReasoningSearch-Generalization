@@ -722,13 +722,25 @@ class ProblemState:
 
 
         # Root Node Setup
-        self.root_prompt = (
+        self.root_prompt = ( 
 
-                "Please reason step by step, and ensure that the final answer includes the correct unit .Output format MUST be exactly one line at the end. Put your final answer on its own line between tags like this:\n <<FINAL>> <answer> <</FINAL>>  .For example : <<FINAL>> 90 <</FINAL>> \n Do not output anything after that final line.\n\n"
+            "Please reason step by step. Write your solution as numbered steps, " 
 
-            f"{self.question}\n\nSolution:\n"
+            "each starting on a new line with \"## Step N:\". Write ONE step at a " 
 
-        )
+            "time. When a step completes the solution, end that step with the " 
+
+            "final answer on its own line between tags like this:\n" 
+
+            "<<FINAL>> <answer> <</FINAL>>\n" 
+
+            "For example: <<FINAL>> 90 <</FINAL>>\n" 
+
+            "Do not output anything after that final line.\n\n" 
+
+            f"{self.question}\n\nSolution:\n" 
+
+        ) 
 
 
         self.prompt_len = len(self.root_prompt)
@@ -1963,6 +1975,9 @@ def run_batched_tot(
                         gen_results,
                         _pipe_gen_toks_cache,
                         _pipe_prm_score_cache,
+                        _pipe_prm_incr_cache,
+                        _pipe_prm_chars_cache,
+                        _pipe_prm_time_cache,
                         pipeline_round_stats,
                     ) = run_round_sync(
                         async_backend,
@@ -1982,14 +1997,9 @@ def run_batched_tot(
                                 ),
                             )
                         ),
+                        prm_mode=prm_mode,
+                        incremental_scorer=incremental_scorer,
                     )
-                    batch_prm_busy_s = float(
-                            pipeline_round_stats.get("prm_busy_s", 0.0)
-                    )
-                    batch_prm_tail_s = float(
-                            pipeline_round_stats.get("prm_tail_s", 0.0)
-                    )
-                    batch_prm_time_s = batch_prm_tail_s
 
                     pipelined_prm_done = True
 
@@ -2217,9 +2227,24 @@ def run_batched_tot(
 
             avg_time = (t1 - t0) / len(batch_prompts) if batch_prompts else 0
             postprocess_t0 = time.time()
-            batch_prm_time_s = 0.0
-            batch_prm_busy_s = 0.0
-            batch_prm_tail_s = 0.0
+
+            if pipelined_prm_done and pipeline_round_stats is not None:
+                batch_prm_busy_s = float(
+                    pipeline_round_stats.get("prm_busy_s", 0.0)
+                )
+                batch_prm_tail_s = float(
+                    pipeline_round_stats.get("prm_tail_s", 0.0)
+                )
+
+                # In pipeline mode, the PRM component that actually extends the
+                # round critical path is the tail after generation finishes.
+                batch_prm_time_s = batch_prm_tail_s
+
+            else:
+                batch_prm_time_s = 0.0
+                batch_prm_busy_s = 0.0
+                batch_prm_tail_s = 0.0
+
             batch_accepted_output_tokens = 0
             batch_dead_children = 0
             batch_new_candidates = 0
@@ -2231,16 +2256,35 @@ def run_batched_tot(
             prm_batch_keys = []
             prm_batch_questions = []
             prm_batch_solutions = []
-
-            # Incremental mode sends cumulative token-id prompts.
             prm_batch_ids = []
-            prm_incr_cache = {}
 
-            gen_toks_cache = {}
-            prm_score_cache = {}
-            prm_chars_cache = {}
+            # Per-child attribution used when pipeline already did PRM.
+            prm_time_cache = {}
 
-            for req_idx, res in enumerate(gen_results):
+            if pipelined_prm_done:
+                # Generation token counts and PRM results have ALREADY been
+                # produced by pipeline.py. Do not score these children again.
+                gen_toks_cache = dict(_pipe_gen_toks_cache)
+                prm_score_cache = dict(_pipe_prm_score_cache)
+                prm_incr_cache = dict(_pipe_prm_incr_cache)
+                prm_chars_cache = dict(_pipe_prm_chars_cache)
+                prm_time_cache = dict(_pipe_prm_time_cache)
+
+            else:
+                gen_toks_cache = {}
+                prm_score_cache = {}
+                prm_incr_cache = {}
+                prm_chars_cache = {}
+
+            # Critical: empty iterator in pipeline mode prevents Phase 2.5 from
+            # rebuilding and rescoring every child.
+            phase25_iter = (
+                ()
+                if pipelined_prm_done
+                else enumerate(gen_results)
+            )
+
+            for req_idx, res in phase25_iter:
                 state_b, parent_b = request_map[req_idx]
                 context_b = parent_b.prompt + parent_b.completion
 
@@ -2314,7 +2358,7 @@ def run_batched_tot(
 
 
             prm_batch_wall_s = 0.0
-            total_chars = 1
+            total_chars = sum(prm_chars_cache.values()) or 1
 
             if prm_batch_keys:
                 _p0 = time.time()
@@ -2445,7 +2489,7 @@ def run_batched_tot(
                     if gen_toks is None:
                         gen_toks = token_counter.count_generated_tokens_delta(context, child_text)
 
-                    gen_toks = token_counter.count_generated_tokens_delta(context, child_text)
+                    
 
                     
 
@@ -2491,26 +2535,42 @@ def run_batched_tot(
                     # PRM Scoring (precomputed in PHASE 2.5)
                     solution_chars = len(solution_so_far or "")
                     key = (req_idx, j)
+                    
+            
+                    score_dt = 0.0
                     cached = prm_score_cache.get(key, None)
                     incr_rec = prm_incr_cache.get(key, None)
 
                     if cached is None:
+                        # A valid child produced by the pipeline MUST already have a PRM
+                        # score. Falling back here would silently cause double scoring.
+                        if pipelined_prm_done:
+                            raise RuntimeError(
+                                f"Pipeline child missing cached PRM score: "
+                                f"problem={state.id} "
+                                f"parent={parent_node.node_id} "
+                                f"key={key}"
+                            )
+
                         s0 = time.time()
 
                         if prm_mode == "full":
                             try:
                                 prm_score = float(
-                                    scorer.score(state.question, solution_so_far)
+                                    scorer.score(
+                                        state.question,
+                                        solution_so_far,
+                                    )
                                 )
                             except Exception as e:
                                 print(f"Scoring Error: {e}")
                                 prm_score = -1.0
 
                         else:
-                            # This should almost never execute because Phase 2.5
-                            # precomputes every valid child. Keep it correct rather
-                            # than silently falling back to full PRM.
-                            steps = list(parent_node.prm_steps) + [child_text]
+                            steps = (
+                                list(parent_node.prm_steps)
+                                + [child_text]
+                            )
 
                             child_ids = incremental_scorer.child_ids(
                                 parent_ids=parent_node.prm_ids,
@@ -2523,11 +2583,14 @@ def run_batched_tot(
                             if child_ids[:plen] != parent_node.prm_ids:
                                 raise RuntimeError(
                                     f"Incremental fallback prefix violation "
-                                    f"problem={state.id} parent={parent_node.node_id}"
+                                    f"problem={state.id} "
+                                    f"parent={parent_node.node_id}"
                                 )
 
                             step_score = float(
-                                incremental_scorer.score_step(child_ids)
+                                incremental_scorer.score_step(
+                                    child_ids
+                                )
                             )
 
                             prm_score = min(
@@ -2550,13 +2613,21 @@ def run_batched_tot(
 
                     else:
                         prm_score = float(cached)
-                        score_dt = prm_batch_wall_s * (
-                            solution_chars / total_chars
-                        )
+
+                        if pipelined_prm_done:
+                            score_dt = float(
+                                prm_time_cache.get(key, 0.0)
+                            )
+                        else:
+                            score_dt = (
+                                prm_batch_wall_s
+                                * solution_chars
+                                / total_chars
+                            )
+
                     state.total_prm_time += score_dt
                     state.total_prm_calls += 1
                     state.total_prm_chars += solution_chars
-                    
 
                     if not math.isfinite(prm_score): prm_score = -1.0
                     batch_children_scored += 1
@@ -2845,8 +2916,23 @@ def run_batched_tot(
             attempted_states = set(s for s, _ in request_map)
             committed_states = attempted_states - expired_states
 
-            if prm_batch_keys:
-                state = request_map[prm_batch_keys[0][0]][0]
+            if pipelined_prm_done and pipeline_round_stats is not None:
+                # Count each actual pipeline PRM microbatch for every problem
+                # represented in that microbatch.
+                for call in pipeline_round_stats.get("prm_calls", []):
+                    problem_ids = set(
+                        call.get("problem_ids", [])
+                    )
+
+                    for state in committed_states:
+                        if str(state.id) in problem_ids:
+                            state.total_prm_batches += 1
+
+            elif prm_batch_keys:
+                state = request_map[
+                    prm_batch_keys[0][0]
+                ][0]
+
                 if state in committed_states:
                     state.total_prm_batches += 1
             # Stage-0 per-state cumulative diagnostics.
