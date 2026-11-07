@@ -1,0 +1,76 @@
+#!/bin/bash                                                                                                                                                                                                                                  
+#PBS -A VeloC                                                                                                                                                                                                                                
+#PBS -q debug                                                                                                                                                                                                                                
+#PBS -l select=1                                                                                                                                                                                                                             
+#PBS -l walltime=01:00:00                                                                                                                                                                                                                    
+#PBS -l filesystems=home:grand                                                                                                                                                                                                               
+#PBS -N prm_offline                                                                                                                                                                                                                          
+#PBS -j oe                                                                                                                                                                                                                                   
+set -euo pipefail
+
+# New standalone benchmark; never sources or invokes smoke_polaris.sh.                                                                                                                                                                       
+PROJECT_ROOT="${PROJECT_ROOT:-/lus/grand/projects/VeloC/atkia/parallel_tree}"
+VLLM_SIF="${VLLM_SIF:-/lus/grand/projects/VeloC/atkia/containers/vllm-openai.sif}"
+CACHE_ROOT="${CACHE_ROOT:-/lus/grand/projects/VeloC/atkia/hf_cache}"
+REPEATS="${REPEATS:-5}"
+K="${K:-5}"
+ORDER="${ORDER:-hf vllm}"
+cd "$PROJECT_ROOT"
+ml use /soft/modulefiles
+ml spack-pe-base
+ml apptainer
+[[ -f "$VLLM_SIF" && -f scripts/bench_prm_offline.py ]]
+RUN_DIR="$PROJECT_ROOT/runlogs/$(date +%Y%m%d_%H%M%S)_prm_offline_${PBS_JOBID%%.*}"
+mkdir -p "$RUN_DIR"
+export TMPDIR="/tmp/${USER}/prm_offline_${PBS_JOBID%%.*}"
+mkdir -p "$TMPDIR"
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export CUDA_VISIBLE_DEVICES=0
+export TOKENIZERS_PARALLELISM=false
+export HF_HUB_DISABLE_XET=1
+export http_proxy=http://proxy.alcf.anl.gov:3128
+export https_proxy="$http_proxy"
+export HTTP_PROXY="$http_proxy" HTTPS_PROXY="$http_proxy"
+export no_proxy=localhost,127.0.0.1
+export NO_PROXY="$no_proxy"
+if [[ -r "$HOME/.secrets/hf_token" ]]; then
+    export HF_TOKEN
+    HF_TOKEN="$(<"$HOME/.secrets/hf_token")"
+fi
+# Use existing container for BOTH backends: identical torch/transformers/CUDA.                                                                                                                                                               
+RUN=(apptainer exec --nv
+     --bind "$PROJECT_ROOT:$PROJECT_ROOT" --bind "$CACHE_ROOT:/cache"
+     --bind "$TMPDIR:$TMPDIR" --pwd "$PROJECT_ROOT"
+     --env "PYTHONPATH=$PROJECT_ROOT"
+     --env CUDA_VISIBLE_DEVICES=0
+     --env HF_HOME=/cache/hf --env HF_HUB_CACHE=/cache/hf/hub
+     --env HUGGINGFACE_HUB_CACHE=/cache/hf/hub
+     --env TRANSFORMERS_CACHE=/cache/hf
+     --env "TMPDIR=$TMPDIR" --env "VLLM_CACHE_ROOT=$TMPDIR/vllm"
+     --env "TRITON_CACHE_DIR=$TMPDIR/triton"
+     --env "TORCHINDUCTOR_CACHE_DIR=$TMPDIR/inductor"
+     --env CC=/usr/bin/gcc --env CXX=/usr/bin/g++
+     --env VLLM_WORKER_MULTIPROC_METHOD=spawn
+     --env VLLM_NO_USAGE_STATS=1
+     "$VLLM_SIF" python3)
+finish() { s=$?; echo "$s" > "$RUN_DIR/EXIT_CODE"; echo "Results: $RUN_DIR (exit $s)"; }
+trap finish EXIT
+printf 'Commit: %s\nOrder: %s\nRepeats: %s\nK: %s\n' "$(git rev-parse HEAD)" "$ORDER" "$REPEATS" "$K" > "$RUN_DIR/manifest.txt"
+nvidia-smi > "$RUN_DIR/gpu.txt"
+cp scripts/bench_prm_offline.py scripts/bench_prm_offline.pbs "$RUN_DIR/"
+# CORPUS allows exact reuse for a reverse-order confirmation run.                                                                                                                                                                            
+CORPUS="${CORPUS:-$RUN_DIR/corpus.json}"
+if [[ ! -f "$CORPUS" ]]; then
+    "${RUN[@]}" scripts/bench_prm_offline.py prepare --out "$RUN_DIR" --corpus "$CORPUS" > "$RUN_DIR/prepare.log" 2>&1
+fi
+for backend in $ORDER; do
+    [[ "$backend" == hf || "$backend" == vllm ]]
+    echo "Running $backend; log: $RUN_DIR/$backend.log"
+    "${RUN[@]}" scripts/bench_prm_offline.py bench --backend "$backend" \
+        --out "$RUN_DIR" --corpus "$CORPUS" --repeats "$REPEATS" --k "$K" > "$RUN_DIR/$backend.log" 2>&1
+done
+"${RUN[@]}" scripts/bench_prm_offline.py report --out "$RUN_DIR" --corpus "$CORPUS" | tee "$RUN_DIR/summary.txt"
+
+
+
+

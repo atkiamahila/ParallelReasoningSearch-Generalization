@@ -403,6 +403,8 @@ if [[ "${PRM_VLLM}" == "1" ]]; then
         --bind /lus/grand/projects/VeloC/atkia:/workspace \
         --bind "${CACHE_ROOT}:/cache" \
         --bind "${SHORT_TMP}:${SHORT_TMP}" \
+	--bind "${PROJECT_ROOT}:${PROJECT_ROOT}" \
+	--env "PRM_NO_DETOKENIZE=${PRM_NO_DETOKENIZE:-0}" \
         --env HF_HOME=/cache/hf \
         --env TRANSFORMERS_CACHE=/cache/hf \
         --env HUGGINGFACE_HUB_CACHE=/cache/hf/hub \
@@ -428,7 +430,8 @@ if [[ "${PRM_VLLM}" == "1" ]]; then
         ${HF_TOKEN:+--env HF_TOKEN="${HF_TOKEN}"} \
         ${HF_TOKEN:+--env HUGGINGFACE_HUB_TOKEN="${HF_TOKEN}"} \
         "${VLLM_SIF}" \
-        vllm serve "${PRM_MODEL}" \
+        python3 "${PROJECT_ROOT}/scripts/serve_prm_no_detok.py" \
+	    --model "${PRM_MODEL}" \
             --host 127.0.0.1 \
             --port "${PRM_PORT}" \
             --download-dir /cache/hf \

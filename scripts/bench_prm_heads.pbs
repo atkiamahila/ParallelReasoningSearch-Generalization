@@ -1,0 +1,250 @@
+#!/bin/bash
+#PBS -A VeloC
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:grand
+#PBS -N prm_heads
+#PBS -j oe
+
+set -euo pipefail
+
+PROJECT_ROOT="${PROJECT_ROOT:-/lus/grand/projects/VeloC/atkia/parallel_tree}"
+VLLM_SIF="${VLLM_SIF:-/lus/grand/projects/VeloC/atkia/containers/vllm-openai.sif}"
+CACHE_ROOT="${CACHE_ROOT:-/lus/grand/projects/VeloC/atkia/hf_cache}"
+
+REPEATS="${REPEATS:-3}"
+MODE="${MODE:-sweep}"
+QUESTIONS="${QUESTIONS:-64}"
+BATCH_SIZES="${BATCH_SIZES:-4 8 16 32 64 128}"
+PROFILE_BATCHES="${PROFILE_BATCHES:-4 32 128}"
+PROFILE_DEPTH="${PROFILE_DEPTH:-2}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
+K="${K:-5}"
+ORDER="${ORDER:-hf hf_full_head vllm}"
+
+[[ "$MODE" == sweep || "$MODE" == profile ]] || exit 2
+
+# Prevent inherited profiling settings from affecting throughput runs.
+unset VLLM_TORCH_PROFILER_DIR
+unset APPTAINERENV_VLLM_TORCH_PROFILER_DIR
+unset SINGULARITYENV_VLLM_TORCH_PROFILER_DIR
+
+cd "$PROJECT_ROOT"
+
+ml use /soft/modulefiles
+ml spack-pe-base
+ml apptainer
+
+[[ -f "$VLLM_SIF" && -f scripts/bench_prm_heads.py ]]
+
+RUN_DIR="$PROJECT_ROOT/runlogs/$(date +%Y%m%d_%H%M%S)_prm_heads_${PBS_JOBID%%.*}"
+mkdir -p "$RUN_DIR"
+
+export TMPDIR="/tmp/${USER}/prm_heads_${PBS_JOBID%%.*}"
+mkdir -p "$TMPDIR"
+
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export CUDA_VISIBLE_DEVICES=0
+export TOKENIZERS_PARALLELISM=false
+export HF_HUB_DISABLE_XET=1
+
+export http_proxy=http://proxy.alcf.anl.gov:3128
+export https_proxy="$http_proxy"
+export HTTP_PROXY="$http_proxy"
+export HTTPS_PROXY="$http_proxy"
+export no_proxy=localhost,127.0.0.1
+export NO_PROXY="$no_proxy"
+
+if [[ -r "$HOME/.secrets/hf_token" ]]; then
+    export HF_TOKEN
+    HF_TOKEN="$(<"$HOME/.secrets/hf_token")"
+fi
+
+# Same container and physical GPU for all scoring arms.
+RUN=(
+    apptainer exec --nv
+    --bind "$PROJECT_ROOT:$PROJECT_ROOT"
+    --bind "$CACHE_ROOT:/cache"
+    --bind "$TMPDIR:$TMPDIR"
+    --pwd "$PROJECT_ROOT"
+    --env "PYTHONPATH=$PROJECT_ROOT"
+    --env CUDA_VISIBLE_DEVICES=0
+    --env HF_HOME=/cache/hf
+    --env HF_HUB_CACHE=/cache/hf/hub
+    --env HUGGINGFACE_HUB_CACHE=/cache/hf/hub
+    --env TRANSFORMERS_CACHE=/cache/hf
+    --env "TMPDIR=$TMPDIR"
+    --env "VLLM_CACHE_ROOT=$TMPDIR/vllm"
+    --env "TRITON_CACHE_DIR=$TMPDIR/triton"
+    --env "TORCHINDUCTOR_CACHE_DIR=$TMPDIR/inductor"
+    --env CC=/usr/bin/gcc
+    --env CXX=/usr/bin/g++
+    --env VLLM_WORKER_MULTIPROC_METHOD=spawn
+    --env VLLM_NO_USAGE_STATS=1
+    "$VLLM_SIF"
+    python3
+)
+
+finish() {
+    s=$?
+    echo "$s" > "$RUN_DIR/EXIT_CODE"
+    echo "Results: $RUN_DIR (exit $s)"
+}
+trap finish EXIT
+
+printf 'Commit: %s\nOrder: %s\nRepeats: %s\nK: %s\n' \
+    "$(git rev-parse HEAD)" "$ORDER" "$REPEATS" "$K" \
+    > "$RUN_DIR/manifest.txt"
+
+nvidia-smi > "$RUN_DIR/gpu.txt"
+
+cp scripts/bench_prm_heads.py scripts/bench_prm_heads.pbs "$RUN_DIR/"
+
+# Prepare a larger corpus, or reuse an explicitly supplied corpus.
+CORPUS="${CORPUS:-$RUN_DIR/corpus.json}"
+
+if [[ -n "${CORPUS_REUSE:-}" ]]; then
+    [[ -f "$CORPUS_REUSE" ]] || {
+        echo "Missing corpus: $CORPUS_REUSE"
+        exit 1
+    }
+    cp "$CORPUS_REUSE" "$RUN_DIR/corpus.json"
+    CORPUS="$RUN_DIR/corpus.json"
+fi
+
+if [[ ! -f "$CORPUS" ]]; then
+    echo "Preparing corpus; log: $RUN_DIR/prepare.log"
+    "${RUN[@]}" scripts/bench_prm_heads.py prepare \
+        --out "$RUN_DIR" \
+        --corpus "$CORPUS" \
+        --questions "$QUESTIONS" \
+        > "$RUN_DIR/prepare.log" 2>&1
+fi
+
+printf 'depth,batch_size,backend,status,exit_code\n' \
+    > "$RUN_DIR/status.csv"
+
+failed=0
+
+if [[ "$MODE" == profile ]]; then
+    DEPTHS="$PROFILE_DEPTH"
+    BATCH_SIZES="$PROFILE_BATCHES"
+else
+    DEPTHS="1 2 4"
+fi
+
+# Reject an undersized corpus before loading scoring models.
+"${RUN[@]}" - "$CORPUS" "$BATCH_SIZES" "$DEPTHS" <<'PYCHECK'
+import json
+import sys
+from collections import Counter
+
+with open(sys.argv[1]) as f:
+    rows = json.load(f)
+
+counts = Counter(r["depth"] for r in rows)
+need = max(map(int, sys.argv[2].split()))
+
+for depth in map(int, sys.argv[3].split()):
+    if counts[depth] < need:
+        raise SystemExit(
+            f"Corpus has {counts[depth]} items at depth {depth}; "
+            f"need {need}. Generate the larger corpus first."
+        )
+PYCHECK
+
+# Fresh process for every backend/condition, including after an OOM.
+for depth in $DEPTHS; do
+    for size in $BATCH_SIZES; do
+        condition="$RUN_DIR/d${depth}_b${size}"
+        mkdir -p "$condition"
+        ok=1
+
+        for backend in $ORDER; do
+            [[ "$backend" == hf ||
+               "$backend" == hf_full_head ||
+               "$backend" == vllm ]] || exit 2
+
+            target="$condition"
+            cmd=bench
+
+            if [[ "$MODE" == profile ]]; then
+                target="$condition/$backend"
+                mkdir -p "$target"
+                cmd=profile
+            fi
+
+            echo "$MODE: depth=$depth batch=$size backend=$backend"
+
+            set +e
+            "${RUN[@]}" scripts/bench_prm_heads.py "$cmd" \
+                --backend "$backend" \
+                --out "$target" \
+                --corpus "$CORPUS" \
+                --repeats "$REPEATS" \
+                --k "$K" \
+                --depths "$depth" \
+                --batch-sizes "$size" \
+                --max-num-seqs "$MAX_NUM_SEQS" \
+                > "$target/$backend.log" 2>&1
+            code=$?
+            set -e
+
+            status=OK
+
+            if (( code != 0 )); then
+                status=ERROR
+                if grep -qiE \
+                    'CUDA out of memory|torch.OutOfMemoryError' \
+                    "$target/$backend.log"; then
+                    status=OOM
+                fi
+                ok=0
+                failed=1
+                echo "$status: see $target/$backend.log"
+            fi
+
+            printf '%s,%s,%s,%s,%s\n' \
+                "$depth" "$size" "$backend" "$status" "$code" \
+                >> "$RUN_DIR/status.csv"
+        done
+
+        if [[ "$MODE" == sweep && "$ok" == 1 ]]; then
+            if ! "${RUN[@]}" scripts/bench_prm_heads.py report \
+                --out "$condition" \
+                --corpus "$CORPUS" \
+                | tee "$condition/summary.txt"; then
+                failed=1
+            fi
+        fi
+    done
+done
+
+# Combine completed condition reports.
+if [[ "$MODE" == sweep ]]; then
+    "${RUN[@]}" - "$RUN_DIR" <<'PYREPORT'
+import csv
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+rows = []
+
+for path in sorted(root.glob("d*_b*/summary.csv")):
+    with path.open() as f:
+        rows.extend(csv.DictReader(f))
+
+if rows:
+    rows.sort(key=lambda r: (int(r["depth"]), int(r["batch_size"])))
+    with (root / "summary.csv").open("w") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+print("Inspect status.csv for missing/OOM conditions,")
+print("and check parity in summary.csv.")
+PYREPORT
+fi
+
+exit "$failed"
