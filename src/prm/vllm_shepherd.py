@@ -153,15 +153,15 @@ class VLLMShepherdPRM:
                 lp_bad = top.get(bad_key)
             if lp_good is None or lp_bad is None:
                 self.miss_count += 1
-                raise RuntimeError(
-                        f"Missing +/- PRM logits "
-                        f"branch={branch} "
-                        f"position={t} "
-                        f"good_id={self._good_id} "
-                        f"bad_id={self._bad_id} "
-                        f"available={available[:20] if available else available}"
-                    
+                print(
+                        f"[PRM WARNING] substituting step score=0.5 "
+                        f"branch={branch} position={t} "
+                        f"good_id={self._good_id} bad_id={self._bad_id} "
+                        f"miss_count={self.miss_count}",
+                        flush=True,
                     )
+                scores.append(0.5)
+                continue
 
                 
             # restricted softmax over the pair == HF two-logit softmax

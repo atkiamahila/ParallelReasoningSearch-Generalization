@@ -44,8 +44,8 @@ GEN_PORT=18000
 PRM_PORT=18001
 PRM_VLLM="${PRM_VLLM:-1}"                   # 1 = also launch vLLM PRM server (GPU 2)
 GEN_GPU_MEM_UTIL=0.90                       # dedicated GPU -> generous KV
-DATASET="data/math500_gsm8k_format.jsonl"     # small slice for smoke
-BATCH_PROBLEMS=1
+DATASET="${DATASET:-data/math500_gsm8k_format.jsonl}"
+BATCH_PROBLEMS="${BATCH_PROBLEMS:-1}"
 
 PRM_VLLM="${PRM_VLLM:-0}"
 HF_PRM_HTTP="${HF_PRM_HTTP:-0}"
@@ -60,7 +60,7 @@ fi
 
 
 BUDGET_TIME="${BUDGET_TIME:-60}"
-BASE_SEED=42
+BASE_SEED="${BASE_SEED:-42}"
 PIPE_CONCURRENCY=64
 
 SEARCH_WIDTH="${SEARCH_WIDTH:-4}"
@@ -70,6 +70,18 @@ STREAM_CHILDREN="${STREAM_CHILDREN:-1}"
 NODE_BOUNDARY="${NODE_BOUNDARY:-step}"
 NODE_TOKENS="${NODE_TOKENS:-100}"
 PRM_MODE="${PRM_MODE:-full}"
+if [[ "$PRM_MODE" == incremental ]]; then
+    PRM_DISPATCH_MODE="${PRM_DISPATCH_MODE:-immediate}"
+else
+    PRM_DISPATCH_MODE="${PRM_DISPATCH_MODE:-grouped}"
+fi
+MAX_PROBLEMS="${MAX_PROBLEMS:-50}"
+case "$PRM_DISPATCH_MODE" in
+    grouped) ;;
+    immediate)
+        [[ "$PRM_MODE" == incremental ]] || { echo "Immediate PRM dispatch requires PRM_MODE=incremental" >&2; exit 2; } ;;
+    *) echo "PRM_DISPATCH_MODE must be grouped or immediate" >&2; exit 2 ;;
+esac
 
 PRM_CONFIG_PATH="${PRM_CONFIG_PATH:-${PROJECT_ROOT}/configs/contract/dpts_match.yaml}"
 
@@ -291,6 +303,13 @@ pipeline stats in batch_metrics, DCGM timeline capture, metric-name audit.
 - batch_problems: ${BATCH_PROBLEMS}
 - budget_time: ${BUDGET_TIME}
 - base_seed: ${BASE_SEED} (per-request seeds derived)
+- search_width: ${SEARCH_WIDTH} (Discover and Diversify)
+- search_branching: ${SEARCH_BRANCHING} (Discover and Diversify)
+- node_boundary: ${NODE_BOUNDARY} (step mode has a 200-token safety cap)
+- prm_mode: ${PRM_MODE}
+- prm_dispatch_mode: ${PRM_DISPATCH_MODE}
+- max_problems: ${MAX_PROBLEMS}
+- stream_children: ${STREAM_CHILDREN}
 - pipelined: yes, max_concurrency=${PIPE_CONCURRENCY}
 - gpu_memory_utilization (gen): ${GEN_GPU_MEM_UTIL}
 
@@ -563,6 +582,7 @@ set +e
 CUDA_VISIBLE_DEVICES="${CONTROLLER_CUDA}" python scripts/run_tierA_batched.py \
     --vllm_url "http://127.0.0.1:${GEN_PORT}" \
     --dataset_path "${DATASET}" \
+    --max_problems "${MAX_PROBLEMS}" \
     --batch_problems "${BATCH_PROBLEMS}" \
     --budget_seconds "${BUDGET_TIME}" \
     --pipelined \
@@ -576,12 +596,10 @@ CUDA_VISIBLE_DEVICES="${CONTROLLER_CUDA}" python scripts/run_tierA_batched.py \
     --seed "${BASE_SEED}" \
     --node_boundary "${NODE_BOUNDARY}" \
     --prm_mode "${PRM_MODE}" \
+    --prm_dispatch_mode "${PRM_DISPATCH_MODE}" \
     --node_tokens "${NODE_TOKENS}" \
-    --prm_url http://127.0.0.1:18001
+    --prm_url http://127.0.0.1:18001 \
     2>&1 | tee "${RUN_DIR}/controller.log"
-CTRL_EXIT=${PIPESTATUS[0]}
-set -e
-
 CTRL_EXIT=${PIPESTATUS[0]}
 set -e
 
@@ -625,8 +643,8 @@ if tot:
     print(f"pipelined rounds: {len(walls)} | total wall {tot:.1f}s")
     print(f"PRM busy {busy_s:.1f}s ({100*busy_s/tot:.1f}% serialized-equiv) "
           f"| PRM tail on critical path {tail_s:.1f}s ({100*tail_s/tot:.1f}%)")
-    print(f"max PRM queue depth: {qmax} "
-          f"({'PRM-bound at times' if qmax > 4 else 'generation-bound'})")
+    print(f"max sampled mixed-event queue depth: {qmax} "
+          "(not a GPU saturation measurement)")
 else:
     print("no pipeline blocks found -- pipelined path did not engage?")
 PYEOF
@@ -639,3 +657,5 @@ fi
 
 log "done. everything in: ${RUN_DIR}"
 exit "${CTRL_EXIT}"
+
+# PRM_IMMEDIATE_PATCH_VERSION = 1

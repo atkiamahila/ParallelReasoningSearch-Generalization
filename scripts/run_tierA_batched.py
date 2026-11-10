@@ -133,7 +133,15 @@ def main():
     )
 
 
+    parser.add_argument("--max_problems", type=int, default=50)
+    parser.add_argument("--prm_dispatch_mode", choices=["grouped", "immediate"], default=None)
     args = parser.parse_args()
+    if args.prm_dispatch_mode is None:
+        args.prm_dispatch_mode = "immediate" if args.prm_mode == "incremental" else "grouped"
+    if args.max_problems < 1:
+        parser.error("--max_problems must be positive")
+    if args.prm_dispatch_mode == "immediate" and (args.prm_mode != "incremental" or not args.pipelined):
+        parser.error("--prm_dispatch_mode immediate requires --pipelined --prm_mode incremental")
 
 
     # Load Config
@@ -157,6 +165,9 @@ def main():
 
 
     cfg = {
+        "pipeline": {
+            "prm_dispatch_mode": args.prm_dispatch_mode,
+        },
 
         "dpts_config": {
 
@@ -196,7 +207,7 @@ def main():
             "depth_guardrail_delta": 3,
             "depth_guardrail_use_first_candidate": False,
             "adaptive_locality_enabled": True,
-            "adaptive_locality_top_m": 10,
+            "adaptive_locality_top_m": int(os.environ.get("SEARCH_TOP_M", "10")),
             "adaptive_locality_lambda_init": 0.2,
             "adaptive_locality_lambda_min": 0.0,
             "adaptive_locality_lambda_max": 1.0,
@@ -487,7 +498,7 @@ def main():
             #if obj.get("id") in TARGET_SET:
                 #problems.append(obj)
 
-    problems = problems[:50]
+    problems = problems[:args.max_problems]
 
 
     # RUN BATCHED SEARCH
@@ -584,3 +595,4 @@ if __name__ == "__main__":
 
     main()
 
+# PRM_IMMEDIATE_PATCH_VERSION = 1

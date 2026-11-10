@@ -143,15 +143,14 @@ class VLLMShepherdIncremental:
     # ------------------------------------------------------------------ #
     # scoring
     # ------------------------------------------------------------------ #
-    def score_step(self, cumulative_ids: List[int]) -> float:
-        """One incremental PRM call: p_good at the trailing tag.
-        cumulative_ids MUST end with step_tag_id."""
+    def _step_payload(self, cumulative_ids: List[int]) -> dict:
+        """Identical reward-token request for synchronous and async dispatch."""
         if not cumulative_ids or cumulative_ids[-1] != self.step_tag_id:
             raise ValueError(
                 "cumulative_ids must end with the step-tag token id; got "
                 f"tail={cumulative_ids[-3:] if cumulative_ids else []}"
             )
-        payload = {
+        return {
             "model": self.model_id,
             "prompt": cumulative_ids,   # vLLM accepts token-id prompts
             "max_tokens": 1,
@@ -160,8 +159,11 @@ class VLLMShepherdIncremental:
             "logprobs": 2,
             "return_tokens_as_token_ids": True,
             "add_special_tokens": False,
-            
         }
+
+    def score_step(self, cumulative_ids: List[int]) -> float:
+        """One incremental PRM call: p_good at the trailing tag."""
+        payload = self._step_payload(cumulative_ids)
         try:
             r = self._session.post(
                 f"{self.base_url}/v1/completions", json=payload,
@@ -174,8 +176,25 @@ class VLLMShepherdIncremental:
                     timeout=self.timeout_s,
                 )
         r.raise_for_status()
+        return self._parse_step_response(r.json())
+
+    async def score_step_async(self, cumulative_ids: List[int], session) -> float:
+        """Use the round's shared aiohttp connection pool; no group barrier.
+
+        The caller bounds concurrency and owns the session lifetime. HTTP,
+        timeout, and malformed-score errors propagate; no fabricated scores.
+        """
+        async with session.post(
+            f"{self.base_url}/v1/completions",
+            json=self._step_payload(cumulative_ids),
+        ) as response:
+            response.raise_for_status()
+            data = await response.json()
+        return self._parse_step_response(data)
+
+    def _parse_step_response(self, data: dict) -> float:
         self.request_count += 1
-        choice = r.json()["choices"][0]
+        choice = data["choices"][0]
         top = (((choice.get("logprobs") or {}).get("top_logprobs")) or [None])[0]
         if not top:
             self.miss_count += 1
@@ -225,3 +244,5 @@ class VLLMShepherdIncremental:
         s = self.score_step(ids)
         agg = min(parent_agg, s) if s == s else float("nan")
         return ids, s, agg
+
+# PRM_IMMEDIATE_PATCH_VERSION = 1

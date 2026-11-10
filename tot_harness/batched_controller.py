@@ -1999,6 +1999,7 @@ def run_batched_tot(
                         ),
                         prm_mode=prm_mode,
                         incremental_scorer=incremental_scorer,
+                        prm_dispatch_mode=cfg.get("pipeline", {}).get("prm_dispatch_mode"),
                     )
 
                     pipelined_prm_done = True
@@ -2091,8 +2092,9 @@ def run_batched_tot(
             except Exception as e:
 
                 print(f"CRITICAL BACKEND ERROR: {e}")
-
-                break
+                # A failed pipeline must make the experiment fail, not return
+                # partial summaries under a successful process exit status.
+                raise
 
             returned_output_tokens_all = []
             returned_child_counts = []
@@ -3064,3 +3066,4 @@ def run_batched_tot(
 
     return [s.summary_data for s in finished_states if hasattr(s, 'summary_data')]
 
+# PRM_IMMEDIATE_PATCH_VERSION = 1

@@ -146,6 +146,7 @@ async def run_round(
     queue_sample_period_s: float = 0.25,
     prm_mode: str = "full",
     incremental_scorer=None,
+    prm_dispatch_mode: str = None,
 ):
     """
     Execute one generation + PRM round.
@@ -166,6 +167,18 @@ async def run_round(
         raise ValueError(
             "prm_mode='incremental' requires incremental_scorer"
         )
+
+    if prm_dispatch_mode is None:
+        prm_dispatch_mode = "immediate" if prm_mode == "incremental" else "grouped"
+    if prm_dispatch_mode not in ("grouped", "immediate"):
+        raise ValueError(f"Unknown prm_dispatch_mode={prm_dispatch_mode}")
+    use_immediate = prm_dispatch_mode == "immediate"
+    if use_immediate and prm_mode != "incremental":
+        raise ValueError("Immediate PRM dispatch currently requires incremental scoring")
+    if not use_immediate and int(prm_microbatch_max) < 1:
+        raise ValueError("Grouped PRM microbatch limit must be positive")
+    if use_immediate and not callable(getattr(incremental_scorer, "score_step_async", None)):
+        raise ValueError("Immediate dispatch requires score_step_async on the incremental scorer")
 
     n_req = len(batch_prompts)
     n_choices = int(sampling.get("n", 1))
@@ -321,6 +334,62 @@ async def run_round(
     # --------------------------------------------------------------
 
     pending_items: List[Dict] = []
+    # Immediate mode starts one async request per prepared child. No local
+    # admission queue, semaphore, worker count, or connection-pool cap.
+    # The set tracks completion/errors and permits cancellation at round exit.
+    score_tasks = set()
+    ready_max = 0
+    active_requests = 0
+    active_max = 0
+    prm_session = None
+
+    def store_score(item, raw_score):
+        if raw_score is None or not math.isfinite(float(raw_score)):
+            raise RuntimeError(f"Invalid pipeline PRM score key={item['key']}: {raw_score}")
+        raw_score = float(raw_score)
+        key = item["key"]
+        if key in prm_score_cache:
+            raise RuntimeError(f"Duplicate PRM result key={key}")
+        final_score = raw_score
+        if prm_mode == "incremental":
+            final_score = min(float(item["parent"].prm_agg), raw_score)
+            rec = dict(item["incr_rec"])
+            rec.update(step_score=raw_score, agg_score=final_score)
+            prm_incr_cache[key] = rec
+        prm_score_cache[key] = final_score
+        prm_chars_cache[key] = int(item["chars"])
+
+    async def score_one(item):
+        nonlocal active_requests, active_max
+        t0 = time.monotonic()
+        active_requests += 1
+        active_max = max(active_max, active_requests)
+        try:
+            raw_score = await incremental_scorer.score_step_async(item["ids"], prm_session)
+            store_score(item, raw_score)
+        except Exception as exc:
+            raise RuntimeError(f"[pipeline/immediate] key={item['key']} PRM scoring failed: {exc}") from exc
+        finally:
+            active_requests -= 1
+        dt = time.monotonic() - t0
+        prm_time_cache[item["key"]] = dt
+        prm_calls.append({
+            "t_start_rel": t0 - round_t0,
+            "wall_s": dt,
+            "n_items": 1,
+            "problem_ids": [str(item["state"].id)],
+            "prm_mode": prm_mode,
+            "key": list(item["key"]),
+            "prompt_tokens": len(item["ids"]),
+            "new_tokens": item["incr_rec"]["new_tokens"],
+            "ready_wait_s": t0 - item["ready_at"],
+            "arrival_to_dispatch_s": t0 - item["arrival_at"],
+        })
+
+    def score_finished(task):
+        # Wake the event consumer on every completion, including failures.
+        # No scoring result waits for other scoring requests to finish.
+        queue.put_nowait(("prm_done", task))
 
     async def flush_prm():
         """
@@ -392,41 +461,8 @@ async def run_round(
             )
 
             for item, raw_score in zip(items, scores):
-                if raw_score is None:
-                    raise RuntimeError(
-                        f"Pipeline PRM returned None "
-                        f"for key={item['key']}"
-                    )
-
-                raw_score = float(raw_score)
-
-                if not math.isfinite(raw_score):
-                    raise RuntimeError(
-                        f"Non-finite pipeline PRM score "
-                        f"key={item['key']}: {raw_score}"
-                    )
-
+                store_score(item, raw_score)
                 key = item["key"]
-
-                if prm_mode == "full":
-                    final_score = raw_score
-
-                else:
-                    parent = item["parent"]
-
-                    final_score = min(
-                        float(parent.prm_agg),
-                        raw_score,
-                    )
-
-                    rec = dict(item["incr_rec"])
-                    rec["step_score"] = raw_score
-                    rec["agg_score"] = final_score
-
-                    prm_incr_cache[key] = rec
-
-                prm_score_cache[key] = final_score
-                prm_chars_cache[key] = int(item["chars"])
 
                 # Same basic amortized attribution idea as the old
                 # Phase 2.5 path, but now per PRM microbatch.
@@ -441,6 +477,8 @@ async def run_round(
                     "t_start_rel": t0 - round_t0,
                     "wall_s": dt,
                     "n_items": len(items),
+                    "ready_wait_sum_s": sum(t0 - item["ready_at"] for item in items),
+                    "arrival_to_dispatch_sum_s": sum(t0 - item["arrival_at"] for item in items),
                     "problem_ids": sorted(
                         {
                             str(item["state"].id)
@@ -455,7 +493,11 @@ async def run_round(
         req_idx: int,
         child_idx: int,
         child_text: str,
+        arrival_at: float,
     ):
+        nonlocal ready_max
+        if (req_idx, child_idx) in gen_toks_cache:
+            raise RuntimeError(f"Duplicate generated child key={(req_idx, child_idx)}")
         state, parent = request_map[req_idx]
 
         gt, item = _prepare_prm_item(
@@ -473,24 +515,31 @@ async def run_round(
         gen_toks_cache[(req_idx, child_idx)] = gt
 
         if item is not None:
-            pending_items.append(item)
+            item["ready_at"] = time.monotonic()
+            item["arrival_at"] = arrival_at
+            if use_immediate:
+                task = asyncio.create_task(score_one(item))
+                score_tasks.add(task)
+                task.add_done_callback(score_finished)
+            else:
+                pending_items.append(item)
+                ready_max = max(ready_max, len(pending_items))
 
     async def consume():
         done_producers = 0
 
-        while done_producers < n_req:
+        while done_producers < n_req or score_tasks:
             first_event = await queue.get()
             events = [first_event]
 
             # Give other producers one event-loop turn to enqueue siblings
             # that completed at nearly the same time.
-            await asyncio.sleep(0)
+            if not use_immediate:
+                await asyncio.sleep(0)
 
-            # Greedily drain immediately available events.
-            while len(events) < max(
-                4,
-                prm_microbatch_max * 4,
-            ):
+            # Immediate dispatch processes one arrival and yields to HTTP requests.
+            # Grouped mode retains the fixed 32-event collection control.
+            while len(events) < (1 if use_immediate else 32):
                 try:
                     events.append(queue.get_nowait())
                 except asyncio.QueueEmpty:
@@ -526,7 +575,10 @@ async def run_round(
                             res.req_idx,
                             j,
                             child_text,
+                            res.t_arrival,
                         )
+                        if use_immediate:
+                            await asyncio.sleep(0)
 
                 # --------------------------------------------------
                 # New path: ONE streamed sibling finished.
@@ -574,7 +626,12 @@ async def run_round(
                         req_idx,
                         j,
                         child.text,
+                        child.t_arrival,
                     )
+
+                elif kind == "prm_done":
+                    score_tasks.remove(obj)
+                    obj.result()  # Propagate scoring errors immediately.
 
                 elif kind == "stream_error":
                     req_idx = int(obj["req_idx"])
@@ -600,7 +657,10 @@ async def run_round(
                         f"Unknown pipeline queue event: {kind}"
                     )
 
-            # Score whatever completed children are available now.
+            if use_immediate:
+                await asyncio.sleep(0)
+
+            # Grouped baseline only. Immediate requests never await a group join.
             if pending_items:
                 await flush_prm()
 
@@ -608,13 +668,45 @@ async def run_round(
         if pending_items:
             await flush_prm()
 
-    consumer_task = asyncio.create_task(consume())
+    try:
+        if use_immediate:
+            import aiohttp
+            prm_session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=incremental_scorer.timeout_s),
+                connector=aiohttp.TCPConnector(limit=0, limit_per_host=0),
+            )
+        consumer_task = asyncio.create_task(consume())
+        tasks = producer_tasks + [consumer_task]
+        # Observe scoring failures immediately, even while generation continues.
+        await asyncio.gather(*tasks)
+    finally:
+        # Also runs on scoring failure, producer failure, and cancellation.
+        cleanup_tasks = producer_tasks + list(score_tasks)
+        if "consumer_task" in locals():
+            cleanup_tasks.append(consumer_task)
+        for task in cleanup_tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*cleanup_tasks, return_exceptions=True)
+        sampler_stop.set()
+        await sampler_task
+        if prm_session is not None:
+            await prm_session.close()
 
-    await asyncio.gather(*producer_tasks)
-    await consumer_task
-
-    sampler_stop.set()
-    await sampler_task
+    # Overlapping HTTP latencies are NOT elapsed stage time. Use the union
+    # of active call intervals, and report summed request time separately.
+    prm_request_sum_s = sum(c["wall_s"] for c in prm_calls)
+    busy_end = 0.0
+    prm_busy_s = 0.0
+    for call in sorted(prm_calls, key=lambda c: c["t_start_rel"]):
+        start = call["t_start_rel"]
+        end = start + call["wall_s"]
+        prm_busy_s += max(0.0, end - max(start, busy_end))
+        busy_end = max(busy_end, end)
+    if use_immediate and prm_request_sum_s > 0:
+        # Controller accounting stays amortized wall time, not sum latency.
+        for key in prm_time_cache:
+            prm_time_cache[key] *= prm_busy_s / prm_request_sum_s
 
     # --------------------------------------------------------------
     # Reconstruct normal AsyncGenResult objects for PHASE 3.
@@ -684,6 +776,19 @@ async def run_round(
         "round_wall_s": round_wall,
         "num_requests": n_req,
         "stream_children": use_stream,
+        "prm_dispatch_mode": prm_dispatch_mode,
+        "prm_active_max": active_max if use_immediate else None,
+        "prm_ready_queue_max": ready_max,
+        "prm_request_sum_s": prm_request_sum_s,
+        "prm_arrival_to_dispatch_sum_s": (
+            sum(c.get("arrival_to_dispatch_sum_s", c.get("arrival_to_dispatch_s", 0.0))
+                for c in prm_calls)
+        ),
+        "prm_ready_wait_sum_s": (
+            sum(c.get("ready_wait_sum_s", c.get("ready_wait_s", 0.0)) for c in prm_calls)
+        ),
+        "prm_microbatch_max": None if use_immediate else int(prm_microbatch_max),
+        "arrival_drain_max": 1 if use_immediate else 32,
 
         # CHILD availability -- this is what matters for streaming.
         "child_arrival_ts_rel_sorted": child_arrivals_rel,
@@ -795,3 +900,5 @@ async def _round_with_cleanup(
         # asyncio.run creates a fresh loop for each round, therefore the
         # session must not survive that loop.
         await backend.close()
+
+# PRM_IMMEDIATE_PATCH_VERSION = 1

@@ -109,7 +109,7 @@ def main():
     ap.add_argument("--prompt_tokens", type=int, default=400,
                     help="approx prompt length; match your workload "
                          "(parent context for gen, question+solution for prm)")
-    ap.add_argument("--levels", default="1,2,4,8,16,32,64,128,256")
+    ap.add_argument("--levels", default="1,8,16,32,64,128,256,512")
     ap.add_argument("--duration_s", type=float, default=30.0)
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
