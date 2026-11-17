@@ -941,7 +941,7 @@ class ProblemState:
 
         return selected_nodes
 
-    def check_budgets(self) -> bool:
+    def check_budgets(self, pending_work=False) -> bool:
 
         """Returns True if problem should stop."""
 
@@ -963,7 +963,7 @@ class ProblemState:
 
             #return True
 
-        if not self.frontier:
+        if not self.frontier and not pending_work:
 
             self.stop_reason = "frontier_empty"
 
@@ -1794,10 +1794,26 @@ def run_batched_tot(
 
     global_step = 0
 
+    early_executor = None
+    close_fraction = float(cfg.get("pipeline", {}).get("early_round_close_fraction", 0.0))
+    if close_fraction:
+        if (batch_problems != 1 or async_backend is None
+                or not getattr(async_backend, "stream_children", False)
+                or prm_mode != "incremental"
+                or cfg.get("pipeline", {}).get("prm_dispatch_mode") != "immediate"
+                or any(s.adaptive_branching_enabled for s in active_states)):
+            raise ValueError("Early close requires one problem, streaming, fixed branching, incremental immediate PRM")
+        from tot_harness.early_round_close import EarlyRoundExecutor
+        early_executor = EarlyRoundExecutor(async_backend, scorer, token_counter,
+            incremental_scorer, is_bad_child_completion, close_fraction, log_f)
+
 
     try:
 
         while active_states:
+
+            if early_executor:
+                early_executor.raise_failed()
 
             global_step += 1
 
@@ -1820,7 +1836,10 @@ def run_batched_tot(
 
                 # 1. Check Budgets
 
-                if state.check_budgets():
+                if state.check_budgets(pending_work=early_executor.has_pending(state) if early_executor else False):
+
+                    if early_executor:
+                        early_executor.cancel_state(state)
 
                     state.finalize()
 
@@ -1835,7 +1854,19 @@ def run_batched_tot(
                 # 2. Pop Parents
             
 
-                parents = state.get_parents_to_expand()
+                if early_executor:
+                    # Keep one expansion request per parent in flight. Waiting
+                    # parents retain their original frontier priority.
+                    held = [x for x in state.frontier if early_executor.parent_pending(state, x[3])]
+                    state.frontier = [x for x in state.frontier if not early_executor.parent_pending(state, x[3])]
+                    heapq.heapify(state.frontier)
+                    try:
+                        parents = state.get_parents_to_expand()
+                    finally:
+                        for item in held:
+                            heapq.heappush(state.frontier, item)
+                else:
+                    parents = state.get_parents_to_expand()
 
                 
 
@@ -1864,7 +1895,7 @@ def run_batched_tot(
             refill_batch()
 
 
-            if not batch_prompts:
+            if not batch_prompts and not (early_executor and early_executor.has_pending()):
 
                 # If active_states is not empty but no one had prompts (e.g. all empty frontiers), 
 
@@ -1971,36 +2002,63 @@ def run_batched_tot(
                     # with generation inside the current search round.
                     from tot_harness.pipeline import run_round_sync
 
-                    (
-                        gen_results,
-                        _pipe_gen_toks_cache,
-                        _pipe_prm_score_cache,
-                        _pipe_prm_incr_cache,
-                        _pipe_prm_chars_cache,
-                        _pipe_prm_time_cache,
-                        pipeline_round_stats,
-                    ) = run_round_sync(
-                        async_backend,
-                        scorer,
-                        token_counter,
-                        batch_prompts,
-                        request_map,
-                        sampling,
-                        batch_id,
-                        is_bad_child_completion,
-                        prm_microbatch_max=int(
-                            cfg.get("pipeline", {}).get(
-                                "prm_microbatch_max",
-                                cfg.get("prm", {}).get(
-                                    "prm_batch_size",
-                                    8,
-                                ),
-                            )
-                        ),
-                        prm_mode=prm_mode,
-                        incremental_scorer=incremental_scorer,
-                        prm_dispatch_mode=cfg.get("pipeline", {}).get("prm_dispatch_mode"),
-                    )
+                    if early_executor:
+                        submitted_meta = {(str(s.id), p.node_id): m
+                            for (s,p),m in zip(request_map,req_meta)}
+                        deadline = min((s.t_first_step if s.t_first_step is not None else s.t_start)
+                                       + s.max_step_time_s for s in active_states)
+                        (request_map, gen_results, _pipe_gen_toks_cache,
+                         _pipe_prm_score_cache, _pipe_prm_incr_cache,
+                         _pipe_prm_chars_cache, _pipe_prm_time_cache,
+                         pipeline_round_stats) = early_executor.run(
+                            batch_prompts, request_map, sampling, batch_id, deadline)
+                        batch_prompts = [p.prompt+p.completion for s,p in request_map]
+                        req_meta = []
+                        for i,(s,p) in enumerate(request_map):
+                            meta = dict(submitted_meta.get((str(s.id),p.node_id), {}))
+                            meta.update(req_idx=i,problem_id=s.id,parent_id=p.node_id,
+                                depth=p.depth,staleness=s.iter-p.created_at_iter,
+                                prompt_tokens=token_counter.count_prompt_tokens(batch_prompts[i]),
+                                phase=_search_phase(s),candidate_count_before=len(s.cand_ids),
+                                state_iter_before=s.iter,
+                                source_children=gen_results[i].source_children)
+                            req_meta.append(meta)
+                        phases = [m['phase'] for m in req_meta]
+                        stales = [m['staleness'] for m in req_meta]
+                        depths = [m['depth'] for m in req_meta]
+                        candidate_counts_before = [m['candidate_count_before'] for m in req_meta]
+                        prompt_toks = [m['prompt_tokens'] for m in req_meta]
+                    else:
+                        (
+                            gen_results,
+                            _pipe_gen_toks_cache,
+                            _pipe_prm_score_cache,
+                            _pipe_prm_incr_cache,
+                            _pipe_prm_chars_cache,
+                            _pipe_prm_time_cache,
+                            pipeline_round_stats,
+                        ) = run_round_sync(
+                            async_backend,
+                            scorer,
+                            token_counter,
+                            batch_prompts,
+                            request_map,
+                            sampling,
+                            batch_id,
+                            is_bad_child_completion,
+                            prm_microbatch_max=int(
+                                cfg.get("pipeline", {}).get(
+                                    "prm_microbatch_max",
+                                    cfg.get("prm", {}).get(
+                                        "prm_batch_size",
+                                        8,
+                                    ),
+                                )
+                            ),
+                            prm_mode=prm_mode,
+                            incremental_scorer=incremental_scorer,
+                            prm_dispatch_mode=cfg.get("pipeline", {}).get("prm_dispatch_mode"),
+                        )
 
                     pipelined_prm_done = True
 
@@ -2437,7 +2495,8 @@ def run_batched_tot(
                 state, parent_node = request_map[req_idx]
                 if state in expired_states:
                     continue
-                parent_node.times_expanded += 1
+                if getattr(res, "count_parent_expansion", True):
+                    parent_node.times_expanded += 1
 
 
                 
@@ -2466,6 +2525,8 @@ def run_batched_tot(
                 
 
                 for j, child_text in enumerate(all_texts):
+                    source_meta = (res.source_children[j]
+                        if hasattr(res, "source_children") else {})
                     lp = None
                     toks = None
                     if hasattr(res, "token_logprobs") and res.token_logprobs is not None and j < len(res.token_logprobs):
@@ -2508,6 +2569,7 @@ def run_batched_tot(
                             "problem_id": state.id,
 
                             "event": "dead_child",
+                            **source_meta,
 
                             "iter": state.iter,
 
@@ -2695,6 +2757,8 @@ def run_batched_tot(
                     
 
                     state.nodes[nid] = new_node
+                    if source_meta:
+                        source_meta = dict(source_meta, commit_monotonic=time.monotonic())
                     state.diag_max_depth_reached = max(
                             int(getattr(state, "diag_max_depth_reached", 0)),
                             int(new_node.depth),
@@ -2738,6 +2802,7 @@ def run_batched_tot(
                         state.log_f.write(json.dumps({
                             "problem_id": state.id,
                             "event": "candidate_arrival",
+                            **source_meta,
                             "iter": state.iter,
                             "node_id": nid,
                             "depth": new_node.depth,
@@ -2835,6 +2900,7 @@ def run_batched_tot(
                         "problem_id": state.id,
 
                         "event": "expand",
+                        **source_meta,
                         "timestamp": time.time(),
 
                         "iter": state.iter,
@@ -2905,7 +2971,8 @@ def run_batched_tot(
                 if (not getattr(parent_node, "is_terminal_candidate", False)
                         and parent_node.depth < state.tree_depth
                         and parent_node.times_expanded < state.max_expansions_per_node):
-                        heapq.heappush(state.frontier, state.frontier_item_for_node(parent_node))
+                        if not early_executor or not any(x[3] == parent_node.node_id for x in state.frontier):
+                            heapq.heappush(state.frontier, state.frontier_item_for_node(parent_node))
 
                     
             # Increment Iterations for all touched states
@@ -3039,6 +3106,16 @@ def run_batched_tot(
                 s.iter += 1
 
             for state in expired_states:
+                if early_executor:
+                    from tot_harness.early_round_close import missing_score_fields
+                    dropped = [dict(m,**missing_score_fields(
+                        prm_score_cache.get((i,j)),prm_incr_cache.get((i,j)),res.texts[j]))
+                        for i,((s,_),res) in enumerate(zip(request_map,gen_results)) if s is state
+                        for j,m in enumerate(res.source_children)]
+                    state.log_f.write(json.dumps(dict(event='early_close_deadline_discard',
+                        problem_id=state.id,returned_children_discarded=len(dropped),
+                        source_children=dropped))+'\n')
+                    early_executor.cancel_state(state)
                 state.stop_reason = "budget_time_round_discarded"
                 state.finalize()
                 if state in active_states:
@@ -3051,6 +3128,10 @@ def run_batched_tot(
     except KeyboardInterrupt:
 
         print("\n[User Interrupt] Stopping search and finalizing...")
+
+    finally:
+        if early_executor:
+            early_executor.close()
 
 
     # Finalize all remaining

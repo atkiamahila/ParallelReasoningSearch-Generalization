@@ -76,6 +76,14 @@ else
     PRM_DISPATCH_MODE="${PRM_DISPATCH_MODE:-grouped}"
 fi
 MAX_PROBLEMS="${MAX_PROBLEMS:-50}"
+ROUND_CLOSE_FRACTION="${ROUND_CLOSE_FRACTION:-0}"
+RUN_EARLY_CLOSE_ABLATION="${RUN_EARLY_CLOSE_ABLATION:-0}"
+if [[ "${RUN_EARLY_CLOSE_ABLATION}" == "1" ]]; then
+    [[ "${PRM_MODE}" == incremental && "${PRM_DISPATCH_MODE}" == immediate && "${PRM_VLLM}" == 1 && "${BATCH_PROBLEMS}" == 1 && "${STREAM_CHILDREN}" == 1 ]] || {
+        echo "Early-close ablation requires PRM_MODE=incremental PRM_DISPATCH_MODE=immediate PRM_VLLM=1 BATCH_PROBLEMS=1 STREAM_CHILDREN=1" >&2
+        exit 2
+    }
+fi
 case "$PRM_DISPATCH_MODE" in
     grouped) ;;
     immediate)
@@ -309,6 +317,8 @@ pipeline stats in batch_metrics, DCGM timeline capture, metric-name audit.
 - prm_mode: ${PRM_MODE}
 - prm_dispatch_mode: ${PRM_DISPATCH_MODE}
 - max_problems: ${MAX_PROBLEMS}
+- early_round_close_fraction: ${ROUND_CLOSE_FRACTION} (0 = original barrier)
+- run_early_close_ablation: ${RUN_EARLY_CLOSE_ABLATION}
 - stream_children: ${STREAM_CHILDREN}
 - pipelined: yes, max_concurrency=${PIPE_CONCURRENCY}
 - gpu_memory_utilization (gen): ${GEN_GPU_MEM_UTIL}
@@ -579,6 +589,15 @@ fi
 
 
 set +e
+if [[ "${RUN_EARLY_CLOSE_ABLATION}" == "1" ]]; then
+    CUDA_VISIBLE_DEVICES="${CONTROLLER_CUDA}" \
+    GEN_URL="http://127.0.0.1:${GEN_PORT}" PRM_URL="http://127.0.0.1:${PRM_PORT}" \
+    DATASET="${DATASET}" MAX_PROBLEMS="${MAX_PROBLEMS}" BUDGET_TIME="${BUDGET_TIME}" \
+    BASE_SEED="${BASE_SEED}" \
+    bash scripts/run_early_close_ablation.sh "${RUN_DIR}/ablation" \
+        2>&1 | tee "${RUN_DIR}/controller.log"
+    CTRL_EXIT=${PIPESTATUS[0]}
+else
 CUDA_VISIBLE_DEVICES="${CONTROLLER_CUDA}" python scripts/run_tierA_batched.py \
     --vllm_url "http://127.0.0.1:${GEN_PORT}" \
     --dataset_path "${DATASET}" \
@@ -597,10 +616,12 @@ CUDA_VISIBLE_DEVICES="${CONTROLLER_CUDA}" python scripts/run_tierA_batched.py \
     --node_boundary "${NODE_BOUNDARY}" \
     --prm_mode "${PRM_MODE}" \
     --prm_dispatch_mode "${PRM_DISPATCH_MODE}" \
+    --early_round_close_fraction "${ROUND_CLOSE_FRACTION}" \
     --node_tokens "${NODE_TOKENS}" \
     --prm_url http://127.0.0.1:18001 \
     2>&1 | tee "${RUN_DIR}/controller.log"
 CTRL_EXIT=${PIPESTATUS[0]}
+fi
 set -e
 
 
@@ -623,6 +644,9 @@ if [[ ${CTRL_EXIT} -eq 0 ]]; then
         echo "## Post-run summary ($(date +%H:%M:%S))"
         echo '```'
         echo "controller exit: 0"
+        if [[ "${RUN_EARLY_CLOSE_ABLATION}" == "1" ]]; then
+            echo "ablation comparison: ${RUN_DIR}/ablation/comparison.csv"
+        fi
         for f in "${RUN_DIR}"/batch_metrics_*.jsonl; do
             [[ -e "$f" ]] || continue
             echo "rounds logged: $(wc -l < "$f")"

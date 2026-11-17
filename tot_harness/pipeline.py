@@ -147,6 +147,7 @@ async def run_round(
     prm_mode: str = "full",
     incremental_scorer=None,
     prm_dispatch_mode: str = None,
+    child_ready_callback=None,
 ):
     """
     Execute one generation + PRM round.
@@ -177,6 +178,8 @@ async def run_round(
         raise ValueError("Immediate PRM dispatch currently requires incremental scoring")
     if not use_immediate and int(prm_microbatch_max) < 1:
         raise ValueError("Grouped PRM microbatch limit must be positive")
+    if child_ready_callback is not None and (not use_immediate or not getattr(backend, "stream_children", False)):
+        raise ValueError("Partial-delivery hook requires immediate PRM and streamed children")
     if use_immediate and not callable(getattr(incremental_scorer, "score_step_async", None)):
         raise ValueError("Immediate dispatch requires score_step_async on the incremental scorer")
 
@@ -239,6 +242,24 @@ async def run_round(
 
     # Availability timestamps for actual CHILD completions.
     child_arrivals_rel: List[float] = []
+    child_metadata = {}
+
+    def notify_ready(key):
+        # Optional experiment hook. The normal barrier path has no subscriber.
+        if child_ready_callback is None:
+            return
+        i, j = key
+        child_ready_callback({
+            **child_metadata[key], "key": key,
+            "text": stream_texts[i][j],
+            "token_logprobs": stream_lp[i][j], "tokens": stream_toks[i][j],
+            "generated_tokens": gen_toks_cache[key],
+            "prm_score": prm_score_cache.get(key),
+            "incr_rec": prm_incr_cache.get(key),
+            "chars": prm_chars_cache.get(key, 0),
+            "prm_http_s": prm_time_cache.get(key, 0.0),
+            "ready_monotonic": time.monotonic(),
+        })
 
     # --------------------------------------------------------------
     # Producers
@@ -385,6 +406,7 @@ async def run_round(
             "ready_wait_s": t0 - item["ready_at"],
             "arrival_to_dispatch_s": t0 - item["arrival_at"],
         })
+        notify_ready(item["key"])
 
     def score_finished(task):
         # Wake the event consumer on every completion, including failures.
@@ -513,6 +535,12 @@ async def run_round(
         )
 
         gen_toks_cache[(req_idx, child_idx)] = gt
+        if child_ready_callback is not None:
+            child_metadata[(req_idx, child_idx)] = {
+                "arrival_monotonic": arrival_at,
+                "send_monotonic": stream_send[req_idx],
+                "source_round_start_monotonic": round_t0,
+            }
 
         if item is not None:
             item["ready_at"] = time.monotonic()
@@ -524,6 +552,9 @@ async def run_round(
             else:
                 pending_items.append(item)
                 ready_max = max(ready_max, len(pending_items))
+        elif child_ready_callback is not None:
+            # Invalid/empty children are delivered once for normal bookkeeping.
+            notify_ready((req_idx, child_idx))
 
     async def consume():
         done_producers = 0

@@ -1,5 +1,6 @@
 
 import argparse
+import math
 
 import yaml
 
@@ -135,6 +136,8 @@ def main():
 
     parser.add_argument("--max_problems", type=int, default=50)
     parser.add_argument("--prm_dispatch_mode", choices=["grouped", "immediate"], default=None)
+    parser.add_argument("--early_round_close_fraction", type=float, default=0.0,
+        help="0: existing barrier; (0,1]: opt-in scored-fraction close with straggler carry-over")
     args = parser.parse_args()
     if args.prm_dispatch_mode is None:
         args.prm_dispatch_mode = "immediate" if args.prm_mode == "incremental" else "grouped"
@@ -142,6 +145,14 @@ def main():
         parser.error("--max_problems must be positive")
     if args.prm_dispatch_mode == "immediate" and (args.prm_mode != "incremental" or not args.pipelined):
         parser.error("--prm_dispatch_mode immediate requires --pipelined --prm_mode incremental")
+    if not math.isfinite(args.early_round_close_fraction) or not 0 <= args.early_round_close_fraction <= 1:
+        parser.error("--early_round_close_fraction must be between 0 and 1")
+    if args.early_round_close_fraction and (
+            args.batch_problems != 1 or not args.stream_children
+            or args.prm_dispatch_mode != "immediate"
+            or args.budget_seconds is None or not math.isfinite(args.budget_seconds)
+            or args.budget_seconds <= 0):
+        parser.error("Early-close prototype requires --batch_problems 1 --stream_children, immediate incremental PRM, and positive --budget_seconds")
 
 
     # Load Config
@@ -167,6 +178,7 @@ def main():
     cfg = {
         "pipeline": {
             "prm_dispatch_mode": args.prm_dispatch_mode,
+            "early_round_close_fraction": args.early_round_close_fraction,
         },
 
         "dpts_config": {
@@ -450,6 +462,8 @@ def main():
     out_dir = os.environ.get("TOT_OUT_DIR", os.path.join(EXP_ROOT, "runlogs"))
 
     os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "resolved_config.json"), "w") as resolved_f:
+        json.dump({"args": vars(args), "cfg": cfg}, resolved_f, indent=2)
 
     
 
