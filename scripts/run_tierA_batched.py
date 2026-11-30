@@ -27,13 +27,16 @@ from src.prm.vllm_shepherd_incremental import VLLMShepherdIncremental
 
 class SimpleTokenCounter:
 
-    def __init__(self, model_name):
+    def __init__(self, model_name, strict=False):
 
         try:
 
             self.tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
 
-        except:
+        except Exception as exc:
+
+            if strict:
+                raise RuntimeError(f"Profiling requires the generator tokenizer: {model_name}") from exc
 
             print("Warning: Could not load specific tokenizer. using 'gpt2' as fallback.")
             self.tokenizer = AutoTokenizer.from_pretrained("gpt2")
@@ -62,7 +65,19 @@ def main():
                     help="Override dpts_config.max_new_tokens for budget sweeps")
 
     parser.add_argument("--budget_seconds", type=float, default=None,
-                    help="Per-problem wall-clock cap in seconds. Binds alongside ")
+                    help="Per-problem wall-clock cap; 0 explicitly disables it")
+    parser.add_argument("--stopping_rule", choices=["legacy", "dpts_confidence", "dpts_relaxed"], default="legacy",
+                    help="dpts_confidence: compare selected-parent PRM with best completed-candidate PRM before expansion")
+    parser.add_argument("--stop_min_candidates", type=int, default=20,
+                    help="Minimum completed candidates before confidence stopping is eligible; not a candidate cap")
+    parser.add_argument("--stop_score_margin", type=float, default=0.02,
+                    help="dpts_relaxed only: absolute PRM gap allowed after the candidate minimum")
+    parser.add_argument("--profile_max_rounds", type=int, default=0,
+                    help="Explicit workload safety limit in completed rounds; 0 disables")
+    parser.add_argument("--parent_pending_gate", choices=["off", "on"], default="off",
+                    help="Prototype one-expansion-in-flight gate; full-wait profiling uses off")
+    parser.add_argument("--profile_child_readiness", action="store_true",
+                    help="Link existing keyed PRM timings to committed children on the native full-wait path")
 
     parser.add_argument("--disable_metrics", action="store_true",help="Disable vLLM /metrics polling (avoid 503 during warmup)")
     parser.add_argument("--dataset_path", default=None,
@@ -143,6 +158,18 @@ def main():
         args.prm_dispatch_mode = "immediate" if args.prm_mode == "incremental" else "grouped"
     if args.max_problems < 1:
         parser.error("--max_problems must be positive")
+    if args.stop_min_candidates < 1:
+        parser.error("--stop_min_candidates must be positive")
+    if not math.isfinite(args.stop_score_margin) or not 0 <= args.stop_score_margin <= 1:
+        parser.error("--stop_score_margin must be finite and in [0, 1]")
+    if args.profile_max_rounds < 0:
+        parser.error("--profile_max_rounds must be nonnegative")
+    if args.profile_max_rounds and args.stopping_rule == "legacy":
+        parser.error("--profile_max_rounds is only for confidence profiling")
+    if args.budget_seconds is not None and (not math.isfinite(args.budget_seconds) or args.budget_seconds < 0):
+        parser.error("--budget_seconds must be finite and nonnegative; 0 disables it")
+    if args.budget_seconds == 0 and args.stopping_rule not in ("dpts_confidence", "dpts_relaxed"):
+        parser.error("An uncapped run requires --stopping_rule dpts_confidence")
     if args.prm_dispatch_mode == "immediate" and (args.prm_mode != "incremental" or not args.pipelined):
         parser.error("--prm_dispatch_mode immediate requires --pipelined --prm_mode incremental")
     if not math.isfinite(args.early_round_close_fraction) or not 0 <= args.early_round_close_fraction <= 1:
@@ -153,6 +180,13 @@ def main():
             or args.budget_seconds is None or not math.isfinite(args.budget_seconds)
             or args.budget_seconds <= 0):
         parser.error("Early-close prototype requires --batch_problems 1 --stream_children, immediate incremental PRM, and positive --budget_seconds")
+    if 0 < args.early_round_close_fraction < 1 and args.parent_pending_gate == "off":
+        parser.error("Gate-off is supported for full wait only; fractional carry-over needs submission-time expansion reservations first")
+    if args.stopping_rule in ("dpts_confidence", "dpts_relaxed") and args.early_round_close_fraction:
+        parser.error("Confidence stopping is currently supported on the native full-wait path (fraction 0)")
+    if args.profile_child_readiness and (not args.pipelined or not args.stream_children
+            or args.prm_dispatch_mode != "immediate" or args.early_round_close_fraction or args.disable_metrics):
+        parser.error("Readiness profiling requires metrics, native full wait, --pipelined --stream_children and immediate incremental PRM")
 
 
     # Load Config
@@ -179,15 +213,17 @@ def main():
         "pipeline": {
             "prm_dispatch_mode": args.prm_dispatch_mode,
             "early_round_close_fraction": args.early_round_close_fraction,
+            "parent_pending_gate": args.parent_pending_gate == "on",
+            "profile_child_readiness": args.profile_child_readiness,
         },
 
         "dpts_config": {
 
             "tree_width": args.batch_width,
 
-            "tree_depth": raw_cfg.get("max_depth", 16),
+            "tree_depth": raw_cfg.get("max_depth", 64),
 
-            "max_rollout": 20, # Safety limit
+            "max_rollout": 20, # Legacy summary field; the controller does not enforce this cap.
 
             "max_step_time": (float(args.budget_seconds) if args.budget_seconds is not None else 5000.0),
 
@@ -244,6 +280,10 @@ def main():
             "early_stop_dpts_style_enabled": False,
             "early_stop_t_star": 10,
             "early_stop_lambda_es": 0.8,
+            "candidate_confidence_stop_enabled": args.stopping_rule in ("dpts_confidence", "dpts_relaxed"),
+            "candidate_confidence_min_candidates": args.stop_min_candidates,
+            "candidate_confidence_margin": args.stop_score_margin if args.stopping_rule == "dpts_relaxed" else 0.0,
+            "profile_max_rounds": args.profile_max_rounds,
             "discover_width": args.discover_width if args.discover_width is not None else args.batch_width,
             "diversify_width": args.diversify_width if args.diversify_width is not None else args.batch_width,
             "discover_branching": (
@@ -296,9 +336,10 @@ def main():
         flush=True,
     )
 
-    print(f"[BUDGET] dpts_config.max_new_tokens={cfg['dpts_config']['max_new_tokens']}")
-
-    print(f"[top_m] dpts_config.max_new_tokens={cfg['dpts_config']['max_new_tokens']}")
+    print(f"[STOP] rule={args.stopping_rule} min_candidates={args.stop_min_candidates} "
+          f"margin={cfg['dpts_config']['candidate_confidence_margin']} max_rounds={args.profile_max_rounds} "
+          f"seconds_cap={cfg['dpts_config']['max_step_time'] or 'disabled'} "
+          f"pending_parent_gate={args.parent_pending_gate}")
 
     overlap_target = float(args.adaptive_locality_overlap_target)
     cfg["dpts_config"]["adaptive_locality_overlap_target"] = overlap_target
@@ -323,6 +364,7 @@ def main():
     # Setup Backend (vLLM)
 
     model_id = args.model_id if args.model_id is not None else raw_cfg["generator"]["model_id"]
+    cfg["llm_config"]["model_id"] = model_id
 
     backend = VLLMBackend(base_url=args.vllm_url, model=model_id)
     async_backend = None
@@ -452,7 +494,7 @@ def main():
 
     # --- NEW: TOKEN COUNTER ---
 
-    token_counter = SimpleTokenCounter(model_id)
+    token_counter = SimpleTokenCounter(model_id, strict=args.profile_child_readiness)
 
 
     # --- NEW: TRACE LOG FILE ---

@@ -22,9 +22,10 @@
 #   GPU 2: optional vLLM PRM       GPU 3: free
 # =============================================================================
 set -euo pipefail
+PROFILE_LAUNCH_START_UNIX=$(date +%s)
 
 # ------------------------- CONFIG: EDIT THESE ------------------------------ #
-PROJECT_ROOT="/lus/grand/projects/VeloC/atkia/parallel_tree"
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Environment setup used by the earlier ToT Polaris jobs.
 # Prefer a copy inside the new repository, otherwise reuse the old setup script.
@@ -38,7 +39,7 @@ CONTAINERS_DIR="/lus/grand/projects/VeloC/atkia/containers"
 VLLM_SIF="${CONTAINERS_DIR}/vllm-openai.sif"
 CACHE_ROOT="/lus/grand/projects/VeloC/atkia/hf_cache"
 CACHE_ROOT="/lus/grand/projects/VeloC/atkia/hf_cache"
-GEN_MODEL="meta-llama/Llama-3.2-3B-Instruct"
+GEN_MODEL="${GEN_MODEL:-meta-llama/Llama-3.2-3B-Instruct}"
 PRM_MODEL="peiyi9979/math-shepherd-mistral-7b-prm"
 GEN_PORT=18000
 PRM_PORT=18001
@@ -78,6 +79,24 @@ fi
 MAX_PROBLEMS="${MAX_PROBLEMS:-50}"
 ROUND_CLOSE_FRACTION="${ROUND_CLOSE_FRACTION:-0}"
 RUN_EARLY_CLOSE_ABLATION="${RUN_EARLY_CLOSE_ABLATION:-0}"
+RUN_MOTIVATION_PROFILE="${RUN_MOTIVATION_PROFILE:-0}"
+if [[ "${RUN_MOTIVATION_PROFILE}" == "1" ]]; then
+    [[ "${RUN_EARLY_CLOSE_ABLATION}" == 0 && "${HF_PRM_HTTP}" == 0 ]] || {
+        echo "Motivation profiling uses a separate vLLM PRM and cannot be mixed with the early-close sweep" >&2
+        exit 2
+    }
+    # This mode is deliberately one seed, native full wait, no seconds cap.
+    GEN_MODEL="${MOTIVATION_GEN_MODEL:-meta-llama/Llama-3.1-8B-Instruct}"
+    PRM_MODE=incremental
+    PRM_DISPATCH_MODE=immediate
+    PRM_VLLM=1
+    BATCH_PROBLEMS=1
+    STREAM_CHILDREN=1
+    NODE_BOUNDARY=step
+    ROUND_CLOSE_FRACTION=0
+    BUDGET_TIME=0
+    export SEARCH_TOP_M="${SEARCH_TOP_M:-32}"
+fi
 if [[ "${RUN_EARLY_CLOSE_ABLATION}" == "1" ]]; then
     [[ "${PRM_MODE}" == incremental && "${PRM_DISPATCH_MODE}" == immediate && "${PRM_VLLM}" == 1 && "${BATCH_PROBLEMS}" == 1 && "${STREAM_CHILDREN}" == 1 ]] || {
         echo "Early-close ablation requires PRM_MODE=incremental PRM_DISPATCH_MODE=immediate PRM_VLLM=1 BATCH_PROBLEMS=1 STREAM_CHILDREN=1" >&2
@@ -319,6 +338,7 @@ pipeline stats in batch_metrics, DCGM timeline capture, metric-name audit.
 - max_problems: ${MAX_PROBLEMS}
 - early_round_close_fraction: ${ROUND_CLOSE_FRACTION} (0 = original barrier)
 - run_early_close_ablation: ${RUN_EARLY_CLOSE_ABLATION}
+- run_motivation_profile: ${RUN_MOTIVATION_PROFILE} (native full wait, pending-parent gate off, confidence stop)
 - stream_children: ${STREAM_CHILDREN}
 - pipelined: yes, max_concurrency=${PIPE_CONCURRENCY}
 - gpu_memory_utilization (gen): ${GEN_GPU_MEM_UTIL}
@@ -589,7 +609,29 @@ fi
 
 
 set +e
-if [[ "${RUN_EARLY_CLOSE_ABLATION}" == "1" ]]; then
+if [[ "${RUN_MOTIVATION_PROFILE}" == "1" ]]; then
+    PROFILE_DRIVER=scripts/run_motivation_profile.py
+    PROFILE_EXTRA=()
+    PROFILE_DEFAULT_OUT="${RUN_DIR}/motivation"
+    if [[ "${PROFILE_CHUNKED:-0}" == 1 ]]; then
+        PROFILE_DRIVER=scripts/run_motivation_chunks.py
+        PROFILE_DEFAULT_OUT="${PROJECT_ROOT}/runlogs/motivation_8b_relaxed_k20_v2"
+        PROFILE_EXTRA=(--stop_score_margin "${STOP_SCORE_MARGIN:-0.02}"
+            --profile_max_rounds "${PROFILE_MAX_ROUNDS:-100}"
+            --problem_start "${PROFILE_PROBLEM_START:-0}" --problem_count "${PROFILE_PROBLEM_COUNT:-0}"
+            --deadline_unix "$((PROFILE_LAUNCH_START_UNIX + ${PROFILE_SESSION_SECONDS:-3000}))")
+    fi
+    CUDA_VISIBLE_DEVICES="${CONTROLLER_CUDA}" python "${PROFILE_DRIVER}" \
+        "${PROFILE_OUT_DIR:-${PROFILE_DEFAULT_OUT}}" \
+        --model_id "${GEN_MODEL}" --vllm_url "http://127.0.0.1:${GEN_PORT}" \
+        --prm_url "http://127.0.0.1:${PRM_PORT}" --dataset_path "${DATASET}" \
+        --max_problems "${MAX_PROBLEMS}" --seed "${BASE_SEED}" \
+        --stop_min_candidates "${STOP_MIN_CANDIDATES:-20}" \
+        --shapes "${PROFILE_SHAPES:-4x4 4x8 8x4 8x8 8x16 16x8 16x16}" \
+        "${PROFILE_EXTRA[@]}" \
+        2>&1 | tee "${RUN_DIR}/controller.log"
+    CTRL_EXIT=${PIPESTATUS[0]}
+elif [[ "${RUN_EARLY_CLOSE_ABLATION}" == "1" ]]; then
     CUDA_VISIBLE_DEVICES="${CONTROLLER_CUDA}" \
     GEN_URL="http://127.0.0.1:${GEN_PORT}" PRM_URL="http://127.0.0.1:${PRM_PORT}" \
     DATASET="${DATASET}" MAX_PROBLEMS="${MAX_PROBLEMS}" BUDGET_TIME="${BUDGET_TIME}" \
@@ -599,6 +641,7 @@ if [[ "${RUN_EARLY_CLOSE_ABLATION}" == "1" ]]; then
     CTRL_EXIT=${PIPESTATUS[0]}
 else
 CUDA_VISIBLE_DEVICES="${CONTROLLER_CUDA}" python scripts/run_tierA_batched.py \
+    --model_id "${GEN_MODEL}" \
     --vllm_url "http://127.0.0.1:${GEN_PORT}" \
     --dataset_path "${DATASET}" \
     --max_problems "${MAX_PROBLEMS}" \
@@ -675,6 +718,8 @@ PYEOF
         done
         echo '```'
     } >> "${RUN_DIR}/RUN.md"
+elif [[ ${CTRL_EXIT} -eq 75 && "${RUN_MOTIVATION_PROFILE}" == 1 && "${PROFILE_CHUNKED:-0}" == 1 ]]; then
+    echo "PAUSED (resume saved checkpoints in the next allocation)" > "${RUN_DIR}/STATUS"
 else
     echo "FAILED (controller exit=${CTRL_EXIT})" > "${RUN_DIR}/STATUS"
 fi

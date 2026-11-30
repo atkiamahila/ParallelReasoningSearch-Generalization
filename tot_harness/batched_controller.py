@@ -629,6 +629,14 @@ class ProblemState:
         self.early_stop_dpts_style_enabled = bool(dcfg.get("early_stop_dpts_style_enabled", False))
         self.early_stop_t_star = int(dcfg.get("early_stop_t_star", 5))
         self.early_stop_lambda_es = float(dcfg.get("early_stop_lambda_es", 0.8))
+        self.candidate_confidence_stop_enabled = bool(dcfg.get("candidate_confidence_stop_enabled", False))
+        self.candidate_confidence_min_candidates = int(dcfg.get("candidate_confidence_min_candidates", 20))
+        self.candidate_confidence_margin = float(dcfg.get("candidate_confidence_margin", 0.0))
+        self.profile_max_rounds = int(dcfg.get("profile_max_rounds", 0))
+        if not math.isfinite(self.candidate_confidence_margin) or not 0 <= self.candidate_confidence_margin <= 1:
+            raise ValueError("candidate_confidence_margin must be finite and in [0, 1]")
+        if self.profile_max_rounds < 0:
+            raise ValueError("profile_max_rounds must be nonnegative")
 
         # State Initialization
 
@@ -947,7 +955,7 @@ class ProblemState:
 
         if self.finished: return True
         _clock0 = self.t_first_step if self.t_first_step is not None else self.t_start
-        if (time.time() - _clock0) > self.max_step_time_s:
+        if self.max_step_time_s > 0 and (time.time() - _clock0) > self.max_step_time_s:
             self.stop_reason = "budget_time"
             return True
 
@@ -1363,6 +1371,40 @@ class ProblemState:
             return True
 
         return False
+
+    def should_stop_before_expansion(self, parents) -> bool:
+        """DPTS/SSDP outer-loop rule, using this harness's min-aggregate PRM.
+
+        Evaluate after selection and before launching another full round. This
+        compares raw goodness signals, not locality/depth-adjusted priorities.
+        It is a heuristic stopping rule, not a proof about unselected nodes.
+        """
+        # A workload safety limit, not a confidence claim. self.iter counts
+        # completed full rounds, so this cannot discard a partly committed round.
+        limit = getattr(self, "profile_max_rounds", 0)
+        if limit and self.iter >= limit:
+            self.stop_reason = "profile_round_limit"
+            self.log_f.write(json.dumps(dict(event="profile_round_limit", problem_id=self.id,
+                iter=self.iter, max_rounds=limit, num_candidates=len(self.cand_ids))) + "\n")
+            return True
+        if (not self.candidate_confidence_stop_enabled or not parents
+                or len(self.cand_ids) < self.candidate_confidence_min_candidates):
+            return False
+        parent_scores = [p.prm_score for p in parents]
+        candidate_scores = [self.nodes[nid].prm_score for nid in self.cand_ids]
+        if any(s is None or not math.isfinite(s) for s in parent_scores + candidate_scores):
+            return False
+        best_parent, best_candidate = max(parent_scores), max(candidate_scores)
+        margin = getattr(self, "candidate_confidence_margin", 0.0)
+        if best_parent >= best_candidate + margin:
+            return False
+        self.stop_reason = "candidate_confidence"
+        self.log_f.write(json.dumps(dict(event="confidence_stop", problem_id=self.id,
+            iter=self.iter, num_candidates=len(self.cand_ids),
+            min_candidates=self.candidate_confidence_min_candidates,
+            best_selected_parent_prm=best_parent, best_candidate_prm=best_candidate,
+            score_margin=margin, parent_candidate_gap=best_parent-best_candidate)) + "\n")
+        return True
 
     
 
@@ -1796,6 +1838,12 @@ def run_batched_tot(
 
     early_executor = None
     close_fraction = float(cfg.get("pipeline", {}).get("early_round_close_fraction", 0.0))
+    parent_pending_gate = bool(cfg.get("pipeline", {}).get("parent_pending_gate", False))
+    if 0 < close_fraction < 1 and not parent_pending_gate:
+        raise ValueError("Gate-off fractional close requires submission-time expansion reservations; use full wait")
+    profile_readiness = bool(cfg.get("pipeline", {}).get("profile_child_readiness", False))
+    if profile_readiness and metrics is None:
+        raise ValueError("Readiness reconstruction requires batch metrics and a metrics URL")
     if close_fraction:
         if (batch_problems != 1 or async_backend is None
                 or not getattr(async_backend, "stream_children", False)
@@ -1854,7 +1902,7 @@ def run_batched_tot(
                 # 2. Pop Parents
             
 
-                if early_executor:
+                if early_executor and parent_pending_gate:
                     # Keep one expansion request per parent in flight. Waiting
                     # parents retain their original frontier priority.
                     held = [x for x in state.frontier if early_executor.parent_pending(state, x[3])]
@@ -1867,6 +1915,12 @@ def run_batched_tot(
                             heapq.heappush(state.frontier, item)
                 else:
                     parents = state.get_parents_to_expand()
+
+                if state.should_stop_before_expansion(parents):
+                    state.finalize()
+                    active_states.remove(state)
+                    finished_states.append(state)
+                    continue
 
                 
 
@@ -2058,6 +2112,7 @@ def run_batched_tot(
                             prm_mode=prm_mode,
                             incremental_scorer=incremental_scorer,
                             prm_dispatch_mode=cfg.get("pipeline", {}).get("prm_dispatch_mode"),
+                            profile_child_readiness=profile_readiness,
                         )
 
                     pipelined_prm_done = True
@@ -2484,7 +2539,7 @@ def run_batched_tot(
                         if state.t_first_step is not None
                         else state.t_start
                     )
-                if round_finish_t - clock0 > state.max_step_time_s:
+                if (not profile_readiness and state.max_step_time_s > 0 and round_finish_t - clock0 > state.max_step_time_s):
                     expired_states.add(state)
 
 

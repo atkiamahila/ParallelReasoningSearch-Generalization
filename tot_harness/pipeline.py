@@ -148,6 +148,7 @@ async def run_round(
     incremental_scorer=None,
     prm_dispatch_mode: str = None,
     child_ready_callback=None,
+    profile_child_readiness=False,
 ):
     """
     Execute one generation + PRM round.
@@ -180,6 +181,9 @@ async def run_round(
         raise ValueError("Grouped PRM microbatch limit must be positive")
     if child_ready_callback is not None and (not use_immediate or not getattr(backend, "stream_children", False)):
         raise ValueError("Partial-delivery hook requires immediate PRM and streamed children")
+    if profile_child_readiness and (child_ready_callback is not None or not use_immediate
+            or not getattr(backend, "stream_children", False)):
+        raise ValueError("Full-wait profiling requires streamed immediate PRM without a partial-delivery callback")
     if use_immediate and not callable(getattr(incremental_scorer, "score_step_async", None)):
         raise ValueError("Immediate dispatch requires score_step_async on the incremental scorer")
 
@@ -783,6 +787,14 @@ async def run_round(
             )
 
     round_t1 = time.monotonic()
+    if profile_child_readiness:
+        errors = [r.error for r in gen_results if r is not None and r.error]
+        if errors or len(gen_toks_cache) != n_req * n_choices:
+            raise RuntimeError(f"Incomplete profiling round {round_id}: {errors}; "
+                               f"resolved {len(gen_toks_cache)}/{n_req*n_choices} children")
+        for i, result in enumerate(gen_results):
+            result.source_children = [dict(source_round_id=round_id,
+                source_req_idx=i, source_child_idx=j) for j in range(n_choices)]
     round_wall = round_t1 - round_t0
 
     parent_done_rel = sorted(
@@ -898,6 +910,11 @@ async def run_round(
             if r is not None
         ],
     }
+
+    if profile_child_readiness:
+        # Keyed PRM intervals already reconstruct child arrival and readiness.
+        # Add only the missing clock anchor; do not duplicate per-child events.
+        round_stats["source_round_start_monotonic"] = round_t0
 
     return (
         gen_results,
