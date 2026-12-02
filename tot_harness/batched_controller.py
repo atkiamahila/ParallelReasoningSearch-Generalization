@@ -319,6 +319,9 @@ def normalize_math_str(s: str) -> str:
 
 
 def answers_match(pred: str, ref: str) -> bool:
+    if os.environ.get("REASONING_TASK", "math") == "mcq":
+        p, r = str(pred or "").strip().upper(), str(ref or "").strip().upper()
+        return bool(re.fullmatch(r"[A-J]", p) and p == r)
     p = normalize_math_str(pred)
     r = normalize_math_str(ref)
 
@@ -751,6 +754,14 @@ class ProblemState:
         ) 
 
 
+        if os.environ.get("REASONING_TASK", "math") == "mcq":
+            self.root_prompt = (
+                'Reason step by step about the multiple-choice question. '
+                'Write one reasoning step at a time, each starting with "## Step N:". '
+                'When finished, give only the option letter in the final tags, '
+                'for example: <<FINAL>> C <</FINAL>>. Do not output anything after that.\n\n'
+                + self.question + '\n\nSolution:\n'
+            )
         self.prompt_len = len(self.root_prompt)
 
         root = Node(node_id="root", parent_id=None, depth=0, prompt=self.root_prompt,completion= "", prm_score=float("-inf"), step_scores=[], generated_tokens= 0,created_at_iter=0,)

@@ -91,6 +91,15 @@ class VLLMShepherdIncremental:
         cand = self.tokenizer.encode(f"{good_token} {bad_token}")[1:]
         self.step_tag_id = self.tokenizer.encode(step_tag)[-1]
         self._good_id, self._bad_id = cand[0], cand[-1]
+        self.versa = os.environ.get("PRM_FORMAT", "shepherd") == "versa"
+        if self.versa:
+            if ids_mode != "retok":
+                raise ValueError("VersaPRM requires canonical RETOK")
+            self.step_tag = " \n\n\n\n"
+            self.step_tag_id = 23535
+            self._good_id, self._bad_id = 10, 12
+            if self.tokenizer.encode(self.step_tag, add_special_tokens=False)[-1] != self.step_tag_id:
+                raise ValueError("Unexpected VersaPRM tokenizer")
         try:
             self._good_str = self.tokenizer.decode([self._good_id])
             self._bad_str = self.tokenizer.decode([self._bad_id])
@@ -132,6 +141,19 @@ class VLLMShepherdIncremental:
         question: str,
         steps_through_child: Sequence[str],
     ) -> List[int]:
+        if self.versa:
+            import re
+            steps = [re.sub(r"^\s*##\s*Step(?:\s+\d+)?\s*:?\s*", "", s).strip()
+                     for s in steps_through_child]
+            # The generator's tags are not the verifier's training format.
+            steps = [re.sub(r"<<FINAL>>\s*([A-J])\s*<</FINAL>>", r"The answer is (\1).", s) for s in steps]
+            text = question + " \n\n" + self.step_tag.join(steps) + self.step_tag
+            ids = self.tokenizer(text, add_special_tokens=True)["input_ids"]
+            if ids[-1] != self.step_tag_id or ids.count(self.step_tag_id) != len(steps):
+                raise ValueError("VersaPRM marker count or trailing marker mismatch")
+            if ids[:len(parent_ids)] != parent_ids:
+                raise ValueError("VersaPRM canonical prefix mismatch")
+            return ids
         if self.ids_mode == "retok":
             return self.tokenizer(
                 canonical_text(question, steps_through_child, self.step_tag),
@@ -156,6 +178,7 @@ class VLLMShepherdIncremental:
             "max_tokens": 1,
             "temperature": 0.0,
             "allowed_token_ids": [self._good_id, self._bad_id],
+            #:"allowed_token_ids": [10, 12],
             "logprobs": 2,
             "return_tokens_as_token_ids": True,
             "add_special_tokens": False,
